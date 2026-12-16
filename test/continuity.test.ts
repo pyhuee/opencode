@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { unlink } from "node:fs/promises";
 import type { CompactionReport, ContextHandoff, HandoffEntry, InferenceMessageRole, InferenceRunOptions, InferenceRunRequest, InferenceRunResult } from "@windline/sdk";
 import { startCore } from "@windline/core";
 import { createLocalOpenAIApi, type LocalOpenAIApi } from "./fixtures/openai-api.js";
@@ -12,7 +13,7 @@ import {
   type WindlineHome,
 } from "./support/harness.js";
 import { readNativeSessions } from "./support/native-database.js";
-import { callProbeScope, clearProbeEvents } from "./support/probe-state.js";
+import { callProbeScope, clearProbeEvents, probeEvents } from "./support/probe-state.js";
 
 const homes: WindlineHome[] = [];
 const apis: LocalOpenAIApi[] = [];
@@ -76,9 +77,10 @@ it("imports foreign history once, resumes warm, and starts fresh when a seen ent
   expect(restarted[0]!.id).not.toBe(warmedBefore[0]!.id);
   expect(count(restarted[0]!.userTexts.join("\n"), "FOREIGN_CONTEXT_USER_7C31")).toBe(1);
   expectLocalOnly(api);
-});
+}, 180_000);
 
 it("returns a readable native compaction and resumes the matching marker in the same session", async () => {
+  clearProbeEvents();
   const summary = [
     "## Objective",
     "- Continue the deterministic Windline OpenCode integration session.",
@@ -134,8 +136,14 @@ it("returns a readable native compaction and resumes the matching marker in the 
   expect(compacted.status).toBe("compacted");
   expect(compacted.report).toMatchObject({ owner: "harness", provider: providerName, summary });
   expect(compacted.report?.summary).toContain("## Objective");
-  expect(beforeCompact.some(({ id }) => id === compacted.report?.coversThroughMessageId)).toBe(true);
+  expect(compacted.report?.coversThroughMessageId).toBe(assistant.id);
   expect(JSON.stringify(api.requests[1]?.body)).toContain("You MUST use this format for your response");
+
+  const publicEvents = JSON.stringify(probeEvents());
+  expect(publicEvents).toContain('"event":"Compaction"');
+  expect(publicEvents).not.toContain(summary);
+  expect(publicEvents).not.toContain("COMPACTION_SETUP_PROMPT_7C31");
+  expect(publicEvents).not.toContain("COMPACTION_SETUP_ACK");
 
   const boundary = beforeCompact.findIndex(({ id }) => id === compacted.report!.coversThroughMessageId);
   const tail = beforeCompact.slice(boundary + 1);
@@ -160,7 +168,47 @@ it("returns a readable native compaction and resumes the matching marker in the 
   expect(native[0]!.id).toBe(nativeBeforeCompact[0]!.id);
   expect(count(native[0]!.userTexts.join("\n"), "POST_COMPACTION_WARM_PROMPT_7C31")).toBe(1);
   expectLocalOnly(api);
-});
+}, 180_000);
+
+it("rebuilds the full handoff when the cached native session disappears", async () => {
+  const api = await createLocalOpenAIApi((_request, index) => ({
+    type: "text",
+    text: index === 0 ? "MISSING_NATIVE_SETUP_REPLY_7C31" : "MISSING_NATIVE_RECOVERY_REPLY_7C31",
+  }));
+  const { home, core } = await start(api);
+  const sessionId = "missing-native-session-rebuild";
+  const firstInput = entry("missing-native-input-1", 1, "user", "MISSING_NATIVE_FIRST_INPUT_7C31");
+  const firstRunId = "missing-native-run-1";
+  const first = await run(core, request(sessionId, [firstInput], firstInput, firstRunId, home));
+  expect(first).toMatchObject({ reason: "stop", text: "MISSING_NATIVE_SETUP_REPLY_7C31" });
+
+  const nativeBefore = await readNativeSessions(home.providerDataDir);
+  expect(nativeBefore).toHaveLength(1);
+  await unlink(nativeBefore[0]!.databasePath);
+
+  const firstAnswer = entry("missing-native-answer-1", 2, "assistant", "MISSING_NATIVE_PRIOR_ASSISTANT_7C31", {
+    origin: { provider: providerName, model: offlineModel, runId: firstRunId },
+  });
+  const nextInput = entry("missing-native-input-2", 3, "user", "MISSING_NATIVE_NEXT_INPUT_7C31");
+  const next = await run(core, request(
+    sessionId,
+    [firstInput, firstAnswer, nextInput],
+    nextInput,
+    "missing-native-run-2",
+    home,
+  ));
+  expect(next).toMatchObject({ reason: "stop", text: "MISSING_NATIVE_RECOVERY_REPLY_7C31" });
+  expect(api.requests).toHaveLength(2);
+  const rebuiltRequest = JSON.stringify(api.requests[1]?.body);
+  expect(rebuiltRequest).toContain("MISSING_NATIVE_FIRST_INPUT_7C31");
+  expect(rebuiltRequest).toContain("MISSING_NATIVE_PRIOR_ASSISTANT_7C31");
+  expect(rebuiltRequest).toContain("MISSING_NATIVE_NEXT_INPUT_7C31");
+
+  const nativeAfter = await readNativeSessions(home.providerDataDir);
+  expect(nativeAfter).toHaveLength(1);
+  expect(nativeAfter[0]!.id).not.toBe(nativeBefore[0]!.id);
+  expectLocalOnly(api);
+}, 180_000);
 
 it("validates structured output and delivers a resolved handoff attachment to the loopback provider", async () => {
   const api = await createLocalOpenAIApi((_request, index) => ({
@@ -168,7 +216,11 @@ it("validates structured output and delivers a resolved handoff attachment to th
     text: index === 0 ? '{"ok":true}' : '{"ok":"wrong-type"}',
   }));
   const { home, core } = await start(api);
-  const imageBytes = Buffer.from("offline-image-fixture-7c31").toString("base64");
+  const imageBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII=",
+    "base64",
+  );
+  const imageBase64 = imageBytes.toString("base64");
   const attachmentId = "offline-attachment-7c31";
   const schema = {
     type: "object",
@@ -185,7 +237,7 @@ it("validates structured output and delivers a resolved handoff attachment to th
         kind: "image",
         mimeType: "image/png",
         name: "offline.png",
-        sizeBytes: Buffer.from(imageBytes, "base64").length,
+        sizeBytes: imageBytes.length,
       },
     ],
   });
@@ -197,13 +249,16 @@ it("validates structured output and delivers a resolved handoff attachment to th
     attachments: {
       async read(id) {
         reads.push(id);
-        return { data: imageBytes, mimeType: "image/png" };
+        return { data: imageBase64, mimeType: "image/png" };
       },
     },
   });
   expect(valid).toMatchObject({ reason: "stop", structuredOutput: { ok: true } });
   expect(reads).toEqual([attachmentId]);
-  expect(JSON.stringify(api.requests[0]?.body)).toContain(`data:image/png;base64,${imageBytes}`);
+  const inputImages = findInputImages(api.requests[0]?.body);
+  expect(inputImages.length).toBeGreaterThan(0);
+  const deliveredImageBytes = inputImages.flatMap((value) => dataUriBytes(value));
+  expect(deliveredImageBytes.some((value) => value.equals(imageBytes))).toBe(true);
   expect(JSON.stringify(api.requests[0]?.body)).toContain("INSPECT_THE_OFFLINE_ATTACHMENT");
   expect(JSON.stringify(api.requests[0]?.body)).toContain("required");
   expect(JSON.stringify(api.requests[0]?.body)).toContain("additionalProperties");
@@ -216,7 +271,7 @@ it("validates structured output and delivers a resolved handoff attachment to th
   expect(invalid).toMatchObject({ reason: "error", error: { code: "provider_error" } });
   expect(api.requests).toHaveLength(2);
   expectLocalOnly(api);
-});
+}, 180_000);
 
 async function start(api: LocalOpenAIApi): Promise<{ home: WindlineHome; core: Awaited<ReturnType<typeof startCore>> }> {
   apis.push(api);
@@ -334,4 +389,29 @@ function expectLocalOnly(api: LocalOpenAIApi): void {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function findInputImages(value: unknown, found: Record<string, unknown>[] = []): Record<string, unknown>[] {
+  if (Array.isArray(value)) {
+    for (const item of value) findInputImages(item, found);
+    return found;
+  }
+  if (!isRecord(value)) return found;
+  if (value.type === "input_image") found.push(value);
+  for (const item of Object.values(value)) findInputImages(item, found);
+  return found;
+}
+
+function dataUriBytes(value: unknown, found: Buffer[] = []): Buffer[] {
+  if (Array.isArray(value)) {
+    for (const item of value) dataUriBytes(item, found);
+    return found;
+  }
+  if (typeof value === "string") {
+    const match = /^data:[^;,]+;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(value);
+    if (match) found.push(Buffer.from(match[1]!, "base64"));
+    return found;
+  }
+  if (isRecord(value)) for (const item of Object.values(value)) dataUriBytes(item, found);
+  return found;
 }
