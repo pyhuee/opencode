@@ -1,0 +1,680 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { chmod, lstat, mkdir, open, readFile, readdir, rename, rmdir, unlink } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import type { CompactionReport, ContextHandoff, HandoffEntry, TokenUsage } from "@windline/sdk";
+
+const DEFAULT_TTL_DAYS = 30;
+const MAX_TTL_DAYS = 365;
+const MAX_RECORD_BYTES = 16 * 1024 * 1024;
+const MAX_SEEN = 100_000;
+const MAX_LIST = 20_000;
+const MAX_STRING = 1_048_576;
+const LOCK_WAIT_MS = 30_000;
+const LOCK_RETRY_MS = 25;
+const LOCK_STALE_MS = 2 * 60_000;
+
+export type SessionRecord = {
+  dbPath: string;
+  nativeId?: string;
+  compatibility: string;
+  model: string;
+  effort?: string;
+  systemPromptHash: string;
+  toolsHash: string;
+  seen: { id: string; hash: string }[];
+  served: string[];
+  compactions: CompactionReport[];
+  contextTokens?: number;
+  contextWindow?: number;
+  lastSeenEntryId?: string;
+  awaitingCompactionMarker?: boolean;
+  pending?: string;
+  updatedAt: number;
+};
+
+/** Disk-backed cache whose paths are derived from digests, never from session ids. */
+export class SessionCache {
+  readonly dataDir: string;
+  readonly sessionsDir: string;
+  private readonly ttlMs: number;
+
+  constructor(dataDir: string, ttlDays = DEFAULT_TTL_DAYS) {
+    if (typeof dataDir !== "string" || !dataDir.trim()) throw new TypeError("Session cache dataDir must be a non-empty path.");
+    if (!Number.isFinite(ttlDays) || ttlDays < 1 || ttlDays > MAX_TTL_DAYS) {
+      throw new RangeError(`Session cache ttlDays must be between 1 and ${MAX_TTL_DAYS}.`);
+    }
+    this.dataDir = resolve(dataDir);
+    this.sessionsDir = join(this.dataDir, "sessions");
+    this.ttlMs = ttlDays * 24 * 60 * 60 * 1000;
+  }
+
+  async initialize(): Promise<void> {
+    await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
+    await assertNoSymlinkAncestors(this.dataDir);
+    await assertDirectory(this.dataDir);
+    await chmod(this.dataDir, 0o700);
+    await mkdir(this.sessionsDir, { recursive: true, mode: 0o700 });
+    await assertDirectory(this.sessionsDir);
+    await chmod(this.sessionsDir, 0o700);
+    for (const name of ["records", "native", "locks"]) {
+      const path = join(this.sessionsDir, name);
+      await mkdir(path, { recursive: true, mode: 0o700 });
+      await assertDirectory(path);
+      await chmod(path, 0o700);
+    }
+  }
+
+  async runExclusive<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    await this.initialize();
+    const lockPath = this.lockPath(key);
+    const handle = await this.acquire(lockPath, signal);
+    try {
+      await this.prune(key);
+      return await fn();
+    } finally {
+      const owned = await handle.stat().catch(() => undefined);
+      await handle.close().catch(() => undefined);
+      if (owned) {
+        const current = await lstat(lockPath).catch(() => undefined);
+        if (current && current.dev === owned.dev && current.ino === owned.ino && !current.isSymbolicLink()) {
+          await unlink(lockPath).catch(ignoreMissing);
+        }
+      }
+    }
+  }
+
+  async get(key: string): Promise<SessionRecord | undefined> {
+    await this.initialize();
+    const path = this.recordPath(key);
+    let handle;
+    try {
+      const linkStat = await lstat(path);
+      if (linkStat.isSymbolicLink() || !linkStat.isFile()) throw unsafe("Session cache record is not a regular file.");
+      handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0));
+      const stat = await handle.stat();
+      if (stat.size > MAX_RECORD_BYTES) return undefined;
+      const text = await handle.readFile({ encoding: "utf8" });
+      const decoded: unknown = JSON.parse(text);
+      const record = parseRecord(decoded, this.nativeRoot(key));
+      if (!record || record.pending || Date.now() - record.updatedAt > this.ttlMs) return undefined;
+      if (!record.nativeId) return undefined;
+      await assertNativePath(record.dbPath, this.nativeRoot(key));
+      if (!(await regularFileExists(record.dbPath))) return undefined;
+      return record;
+    } catch (error) {
+      if (isUnsafe(error)) throw error;
+      if (errorCode(error) === "ENOENT") return undefined;
+      return undefined;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async set(key: string, record: SessionRecord): Promise<void> {
+    await this.initialize();
+    const safe = parseRecord(record, this.nativeRoot(key));
+    if (!safe) throw new TypeError("Invalid session cache record.");
+    await assertNativePath(safe.dbPath, this.nativeRoot(key));
+    const serialized = JSON.stringify(safe);
+    if (Buffer.byteLength(serialized, "utf8") > MAX_RECORD_BYTES) throw new RangeError("Session cache record is too large.");
+    const path = this.recordPath(key);
+    const existing = await lstat(path).catch(() => undefined);
+    if (existing?.isSymbolicLink()) throw unsafe("Session cache record path must not be a symbolic link.");
+    if (existing && !existing.isFile()) throw unsafe("Session cache record path must be a regular file.");
+    const tempPath = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
+    let handle;
+    try {
+      handle = await open(tempPath,
+        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+        0o600);
+      await handle.writeFile(serialized, "utf8");
+      await handle.sync();
+      await handle.close();
+      handle = undefined;
+      await rename(tempPath, path);
+    } catch (error) {
+      await handle?.close().catch(() => undefined);
+      await unlink(tempPath).catch(ignoreMissing);
+      throw error;
+    }
+  }
+
+  async allocateDbPath(key: string): Promise<string> {
+    await this.initialize();
+    const root = this.nativeRoot(key);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    await assertDirectory(root);
+    await chmod(root, 0o700);
+    const privateDir = join(root, randomUUID());
+    await mkdir(privateDir, { mode: 0o700 });
+    await assertDirectory(privateDir);
+    return join(privateDir, "opencode.db");
+  }
+
+  async delete(key: string): Promise<void> {
+    await this.initialize();
+    await this.removeRecord(key);
+    const root = this.nativeRoot(key);
+    const stat = await lstat(root).catch(() => undefined);
+    if (!stat) return;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafe("Native session directory is not a private directory.");
+    await removeTreeNoSymlinks(root);
+  }
+
+  async removeNativePath(key: string, dbPath: string): Promise<void> {
+    await this.initialize();
+    await assertNativePath(dbPath, this.nativeRoot(key));
+    const privateDir = dirname(dbPath);
+    const stat = await lstat(privateDir).catch(() => undefined);
+    if (!stat) return;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafe("Native session path is unsafe.");
+    await removeTreeNoSymlinks(privateDir);
+  }
+
+  async prune(exceptKey?: string): Promise<void> {
+    await this.initialize();
+    const recordsDir = join(this.sessionsDir, "records");
+    for (const name of await readdir(recordsDir)) {
+      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+      const key = name.slice(0, -5);
+      if (key === exceptKey || await this.hasLock(key)) continue;
+      const path = join(recordsDir, name);
+      const stat = await lstat(path).catch(() => undefined);
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+      const value = await readRegularJson(path).catch(() => undefined);
+      const record = parseRecord(value, this.nativeRoot(key));
+      const nativeMtime = await this.nativeTreeMtime(key).catch(() => 0);
+      const mostRecent = Math.max(stat.mtimeMs, record?.updatedAt ?? 0, nativeMtime);
+      const old = Date.now() - mostRecent > this.ttlMs || !record;
+      if (old) await this.delete(key);
+    }
+    const nativeDir = join(this.sessionsDir, "native");
+    for (const name of await readdir(nativeDir)) {
+      if (!/^[a-f0-9]{64}$/.test(name) || name === exceptKey || await this.hasLock(name)) continue;
+      const path = join(nativeDir, name);
+      const stat = await lstat(path).catch(() => undefined);
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      const lastUsed = await this.nativeTreeMtime(name).catch(() => stat.mtimeMs);
+      if (Date.now() - lastUsed <= this.ttlMs) continue;
+      await removeTreeNoSymlinks(path);
+    }
+  }
+
+  private async removeRecord(key: string): Promise<void> {
+    const path = this.recordPath(key);
+    const stat = await lstat(path).catch(() => undefined);
+    if (!stat) return;
+    if (stat.isSymbolicLink() || !stat.isFile()) throw unsafe("Session cache record path is unsafe.");
+    await unlink(path);
+  }
+
+  private recordPath(key: string): string {
+    this.validateKey(key);
+    return join(this.sessionsDir, "records", `${key}.json`);
+  }
+
+  private nativeRoot(key: string): string {
+    this.validateKey(key);
+    return join(this.sessionsDir, "native", key);
+  }
+
+  private lockPath(key: string): string {
+    this.validateKey(key);
+    return join(this.sessionsDir, "locks", `${key}.lock`);
+  }
+
+  private async nativeTreeMtime(key: string): Promise<number> {
+    const root = this.nativeRoot(key);
+    const stat = await lstat(root).catch(() => undefined);
+    if (!stat) return 0;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafe("Native session directory is unsafe.");
+    return newestMtimeNoSymlinks(root);
+  }
+
+  private validateKey(key: string): void {
+    if (!/^[a-f0-9]{64}$/.test(key)) throw new TypeError("Session cache key must be a SHA-256 digest.");
+  }
+
+  private async acquire(path: string, signal?: AbortSignal) {
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    while (true) {
+      if (signal?.aborted) throw inferenceError("cancelled", "Waiting for the OpenCode session lock was cancelled.");
+      try {
+        const handle = await open(path,
+          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+          0o600);
+        await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }), "utf8");
+        await handle.sync();
+        return handle;
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+        const stat = await lstat(path).catch(() => undefined);
+        if (stat?.isSymbolicLink() || stat && !stat.isFile()) throw unsafe("Session lock path is unsafe.");
+        if (stat && await lockIsStale(path, stat.mtimeMs)) {
+          await unlink(path).catch(ignoreMissing);
+          continue;
+        }
+        if (Date.now() >= deadline) throw inferenceError("provider_unavailable", "The OpenCode session is already being used by another request.", true);
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, LOCK_RETRY_MS));
+      }
+    }
+  }
+
+  private async hasLock(key: string): Promise<boolean> {
+    const path = this.lockPath(key);
+    const stat = await lstat(path).catch(() => undefined);
+    if (!stat) return false;
+    if (stat.isSymbolicLink() || !stat.isFile()) return true;
+    const value = await readRegularJson(path).catch(() => undefined);
+    if (isObjectLike(value) && typeof value.pid === "number" && Number.isInteger(value.pid)) {
+      return await processIsAlive(value.pid);
+    }
+    return Date.now() - stat.mtimeMs <= LOCK_STALE_MS;
+  }
+}
+
+/** Strict history continuity and compaction ownership check for a cached OpenCode session. */
+export function canResume(record: SessionRecord, handoff: ContextHandoff, compatibility: string, provider = "windline-opencode"): boolean {
+  try {
+    if (!validRecordShape(record) || !validHandoff(handoff) || record.pending || !record.nativeId || record.compatibility !== compatibility) return false;
+    if (handoff.input && !validInputBoundary(handoff)) return false;
+    if (record.awaitingCompactionMarker && (!handoff.entries[0] || !matchesMostRecentCompaction(record, handoff.entries[0]!, provider))) return false;
+    if (!compactionsCompatible(record, handoff.entries, provider)) return false;
+    const seenHashById = new Map(record.seen.map((seen) => [seen.id, seen.hash]));
+    const seenIndexById = new Map(record.seen.map((seen, index) => [seen.id, index]));
+    const positions = new Map<string, { index: number; hash: string }>();
+    for (let index = 0; index < handoff.entries.length; index += 1) {
+      const entry = handoff.entries[index]!;
+      if (positions.has(entry.id)) return false;
+      const alreadySeen = seenHashById.get(entry.id) === entry.hash;
+      const markerIsExpected = index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider);
+      if (entry.origin?.provider === provider && !wasServed(record, entry, provider) && !alreadySeen && !markerIsExpected) return false;
+      positions.set(entry.id, { index, hash: entry.hash });
+    }
+    let previousIndex = -1;
+    const seenIds = new Set<string>();
+    for (const seen of record.seen) {
+      if (seenIds.has(seen.id)) return false;
+      seenIds.add(seen.id);
+      const current = positions.get(seen.id);
+      if (!current) {
+        if (coveredByOwnCompaction(record, handoff.entries, seen.id, provider, seenIndexById)) continue;
+        return false;
+      }
+      if (current.hash !== seen.hash || current.index <= previousIndex) return false;
+      previousIndex = current.index;
+    }
+    const inputIndex = handoff.input
+      ? handoff.entries.findIndex((entry) => entry.id === handoff.input!.fromEntryId)
+      : -1;
+    if (handoff.input && inputIndex <= previousIndex) return false;
+    for (let index = 0; index < previousIndex; index += 1) {
+      const entry = handoff.entries[index]!;
+      if (seenIds.has(entry.id) || (index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider))) continue;
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface CompactionHead {
+  seen: { id: string; hash: string }[];
+  lastSeenEntryId: string;
+}
+
+/** Advance a compactable warm session through its own unrecorded output at the current handoff head. */
+export function compactionHead(
+  record: SessionRecord,
+  handoff: ContextHandoff,
+  provider = "windline-opencode",
+): CompactionHead | undefined {
+  if (!record.seen.length || handoff.input || !canResume(record, handoff, record.compatibility, provider)) return undefined;
+  const positions = new Map(handoff.entries.map((entry, index) => [entry.id, index]));
+  const seenHashById = new Map(record.seen.map((entry) => [entry.id, entry.hash]));
+  const lastSeenIndex = record.seen.reduce((last, item) => {
+    return seenHashById.get(item.id) === item.hash ? Math.max(last, positions.get(item.id) ?? -1) : last;
+  }, -1);
+  for (let index = 0; index < handoff.entries.length; index += 1) {
+    const entry = handoff.entries[index]!;
+    if (seenHashById.get(entry.id) === entry.hash) continue;
+    if (index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider)) continue;
+    if (index <= lastSeenIndex || !isOwnOutput(entry, record, provider)) return undefined;
+  }
+  const last = handoff.entries.at(-1);
+  if (!last) return undefined;
+  return {
+    seen: handoff.entries.map(({ id, hash }) => ({ id, hash })),
+    lastSeenEntryId: last.id,
+  };
+}
+
+/** Return only the missed canonical entries which a warm session needs to import. */
+export function missedHistory(record: SessionRecord, handoff: ContextHandoff, provider = "windline-opencode"): HandoffEntry[] {
+  if (!validHandoff(handoff)) return [];
+  const prior = entriesBeforeInput(handoff);
+  if (!canResume(record, handoff, record.compatibility, provider)) return freshHistory(prior);
+  const seen = new Set(record.seen.map((entry) => entry.id));
+  return prior.filter((entry) => !seen.has(entry.id) && !wasServed(record, entry, provider) &&
+    !matchesOwnCompaction(record, entry, provider) && importable(entry));
+}
+
+function freshHistory(entries: HandoffEntry[]): HandoffEntry[] {
+  let start = 0;
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    if (entries[index]!.kind === "compaction") {
+      start = index;
+      break;
+    }
+  }
+  return entries.slice(start).filter(importable);
+}
+
+function entriesBeforeInput(handoff: ContextHandoff): HandoffEntry[] {
+  if (!handoff.input) return handoff.entries;
+  const index = handoff.entries.findIndex((entry) => entry.id === handoff.input!.fromEntryId);
+  return index < 0 ? [] : handoff.entries.slice(0, index);
+}
+
+function validInputBoundary(handoff: ContextHandoff): boolean {
+  return !!handoff.input && handoff.entries.filter((entry) => entry.id === handoff.input!.fromEntryId).length === 1;
+}
+
+function compactionsCompatible(record: SessionRecord, entries: HandoffEntry[], provider: string): boolean {
+  const seenHashById = new Map(record.seen.map((seen) => [seen.id, seen.hash]));
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index]!;
+    if (!hasCompactionPart(entry)) continue;
+    if (index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider)) continue;
+    if (seenHashById.get(entry.id) === entry.hash && matchesOwnCompaction(record, entry, provider)) continue;
+    return false;
+  }
+  return true;
+}
+
+function matchesOwnCompaction(record: SessionRecord, entry: HandoffEntry, provider: string): boolean {
+  return entry.parts.some((part) => part.type === "compaction" && part.owner === "harness" && part.provider === provider &&
+    record.compactions.some((report) => report.owner === "harness" && report.provider === provider &&
+      report.coversThroughMessageId === part.coversThroughMessageId && (report.summary ?? null) === (part.summary ?? null)));
+}
+
+function matchesMostRecentCompaction(record: SessionRecord, entry: HandoffEntry, provider: string): boolean {
+  const report = record.compactions.at(-1);
+  if (!report || report.owner !== "harness" || report.provider !== provider) return false;
+  return entry.parts.some((part) => part.type === "compaction" && part.owner === "harness" && part.provider === provider &&
+    report.coversThroughMessageId === part.coversThroughMessageId && (report.summary ?? null) === (part.summary ?? null));
+}
+
+function coveredByOwnCompaction(
+  record: SessionRecord,
+  entries: HandoffEntry[],
+  missingId: string,
+  provider: string,
+  seenIndexById: Map<string, number>,
+): boolean {
+  const seenIndex = seenIndexById.get(missingId) ?? -1;
+  if (seenIndex < 0 || !record.awaitingCompactionMarker || !entries[0] || !matchesMostRecentCompaction(record, entries[0]!, provider)) return false;
+  const part = entries[0]!.parts.find((item) => item.type === "compaction" && item.provider === provider);
+  if (!part || part.type !== "compaction") return false;
+  const boundaryIndex = seenIndexById.get(part.coversThroughMessageId) ?? -1;
+  return boundaryIndex >= 0 && seenIndex <= boundaryIndex;
+}
+
+function hasCompactionPart(entry: HandoffEntry): boolean {
+  return entry.parts.some((part) => part.type === "compaction");
+}
+
+function isOwnOutput(entry: HandoffEntry, record: SessionRecord, provider: string): boolean {
+  const hasToolActivity = entry.role === "tool" || entry.parts.some((part) => part.type === "tool_call" || part.type === "tool_result");
+  const assistantOrTool = entry.role === "assistant" || entry.role === "tool" || hasToolActivity;
+  return entry.kind === "message" && assistantOrTool && wasServed(record, entry, provider);
+}
+
+function wasServed(record: SessionRecord, entry: HandoffEntry, provider: string): boolean {
+  if (entry.origin?.provider !== provider) return false;
+  if (typeof entry.origin.runId !== "string" || !record.served.includes(entry.origin.runId)) return false;
+  return true;
+}
+
+function importable(entry: HandoffEntry): boolean {
+  return !entry.parts.some((part) => part.type === "compaction") || entry.parts.some((part) =>
+    part.type === "compaction" && typeof part.summary === "string" && part.summary.length > 0);
+}
+
+function validHandoff(value: unknown): value is ContextHandoff {
+  if (!isObject(value) || !Array.isArray(value.entries)) return false;
+  const ids = new Set<string>();
+  let seq = -Infinity;
+  for (const entry of value.entries) {
+    if (!isObject(entry) || typeof entry.id !== "string" || !entry.id || typeof entry.hash !== "string" || !entry.hash ||
+        typeof entry.seq !== "number" || !Number.isFinite(entry.seq) || entry.seq <= seq || !Array.isArray(entry.parts)) return false;
+    if (ids.has(entry.id)) return false;
+    ids.add(entry.id);
+    seq = entry.seq;
+  }
+  return true;
+}
+
+function parseRecord(value: unknown, root: string): SessionRecord | undefined {
+  if (!validRecordShape(value) || !isWithin(value.dbPath, root)) return undefined;
+  const privateName = relative(root, value.dbPath).split(sep);
+  if (privateName.length !== 2 || !/^[0-9a-f-]{36}$/.test(privateName[0]!) || privateName[1] !== "opencode.db") return undefined;
+  if ([value.nativeId, value.compatibility, value.model, value.effort, value.systemPromptHash, value.toolsHash,
+    value.lastSeenEntryId, value.pending].some((item) => item !== undefined && item.length > MAX_STRING)) return undefined;
+  if (value.seen.some((item) => item.id.length > MAX_STRING || item.hash.length > MAX_STRING) ||
+      value.served.some((item) => item.length > MAX_STRING) ||
+      value.compactions.some((item) => item.coversThroughMessageId.length > MAX_STRING ||
+        (typeof item.summary === "string" && item.summary.length > MAX_STRING))) return undefined;
+  return {
+    dbPath: value.dbPath,
+    ...(value.nativeId ? { nativeId: value.nativeId } : {}),
+    compatibility: value.compatibility,
+    model: value.model,
+    ...(value.effort === undefined ? {} : { effort: value.effort }),
+    systemPromptHash: value.systemPromptHash,
+    toolsHash: value.toolsHash,
+    seen: value.seen.map(({ id, hash }) => ({ id, hash })),
+    served: [...value.served],
+    compactions: value.compactions.map(copyReport),
+    ...(value.contextTokens === undefined ? {} : { contextTokens: value.contextTokens }),
+    ...(value.contextWindow === undefined ? {} : { contextWindow: value.contextWindow }),
+    ...(value.lastSeenEntryId === undefined ? {} : { lastSeenEntryId: value.lastSeenEntryId }),
+    ...(value.awaitingCompactionMarker === undefined ? {} : { awaitingCompactionMarker: value.awaitingCompactionMarker }),
+    ...(value.pending === undefined ? {} : { pending: value.pending }),
+    updatedAt: value.updatedAt,
+  };
+}
+
+function validRecordShape(value: unknown): value is SessionRecord {
+  return isObject(value) && typeof value.dbPath === "string" &&
+    (value.nativeId === undefined || typeof value.nativeId === "string") &&
+    typeof value.compatibility === "string" && typeof value.model === "string" &&
+    (value.effort === undefined || typeof value.effort === "string") &&
+    typeof value.systemPromptHash === "string" && typeof value.toolsHash === "string" &&
+    Array.isArray(value.seen) && value.seen.length <= MAX_SEEN && value.seen.every((item) =>
+      isObject(item) && typeof item.id === "string" && typeof item.hash === "string") &&
+    Array.isArray(value.served) && value.served.length <= MAX_LIST && value.served.every((item) => typeof item === "string") &&
+    Array.isArray(value.compactions) && value.compactions.length <= MAX_LIST && value.compactions.every(isCompactionReport) &&
+    optionalFinite(value.contextTokens) && optionalFinite(value.contextWindow) &&
+    (value.lastSeenEntryId === undefined || typeof value.lastSeenEntryId === "string") &&
+    (value.awaitingCompactionMarker === undefined || typeof value.awaitingCompactionMarker === "boolean") &&
+    (value.pending === undefined || typeof value.pending === "string") &&
+    typeof value.updatedAt === "number" && Number.isFinite(value.updatedAt) && value.updatedAt >= 0;
+}
+
+function isCompactionReport(value: unknown): value is CompactionReport {
+  return isObject(value) && value.owner === "harness" && value.provider === "windline-opencode" &&
+    typeof value.coversThroughMessageId === "string" &&
+    (value.summary === undefined || value.summary === null || typeof value.summary === "string") &&
+    optionalFinite(value.tokensBefore) && optionalFinite(value.tokensAfter) &&
+    (value.usage === undefined || isTokenUsage(value.usage));
+}
+
+function copyReport(value: CompactionReport): CompactionReport {
+  return {
+    owner: "harness",
+    provider: "windline-opencode",
+    ...(value.ownerPluginId === undefined ? {} : { ownerPluginId: value.ownerPluginId }),
+    ...(value.summary === undefined ? {} : { summary: value.summary }),
+    coversThroughMessageId: value.coversThroughMessageId,
+    ...(value.tokensBefore === undefined ? {} : { tokensBefore: value.tokensBefore }),
+    ...(value.tokensAfter === undefined ? {} : { tokensAfter: value.tokensAfter }),
+    ...(value.usage === undefined ? {} : { usage: copyUsage(value.usage) }),
+  };
+}
+
+function isTokenUsage(value: unknown): value is TokenUsage {
+  return isObject(value) && finite(value.inputTokens) && finite(value.outputTokens) &&
+    optionalFinite(value.reasoningTokens) && optionalFinite(value.cacheReadTokens) &&
+    optionalFinite(value.cacheWriteTokens) && optionalFinite(value.contextTokens);
+}
+
+function copyUsage(value: TokenUsage): TokenUsage {
+  return {
+    inputTokens: value.inputTokens,
+    outputTokens: value.outputTokens,
+    ...(value.reasoningTokens === undefined ? {} : { reasoningTokens: value.reasoningTokens }),
+    ...(value.cacheReadTokens === undefined ? {} : { cacheReadTokens: value.cacheReadTokens }),
+    ...(value.cacheWriteTokens === undefined ? {} : { cacheWriteTokens: value.cacheWriteTokens }),
+    ...(value.contextTokens === undefined ? {} : { contextTokens: value.contextTokens }),
+  };
+}
+
+function optionalFinite(value: unknown): boolean {
+  return value === undefined || finite(value);
+}
+
+function finite(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+async function assertDirectory(path: string): Promise<void> {
+  const stat = await lstat(path);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafe("Session cache directories must not be symbolic links.");
+}
+
+async function regularFileExists(path: string): Promise<boolean> {
+  try {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink()) throw unsafe("Native database path must not be a symbolic link.");
+    return stat.isFile();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function assertNativePath(dbPath: string, root: string): Promise<void> {
+  if (!isWithin(dbPath, root)) throw unsafe("Native database path escapes the session cache.");
+  await assertNoSymlinkAncestors(dirname(dbPath));
+  const parts = relative(root, dbPath).split(sep);
+  if (parts.length !== 2 || !/^[0-9a-f-]{36}$/.test(parts[0]!) || parts[1] !== "opencode.db") {
+    throw unsafe("Native database path has an invalid private-session layout.");
+  }
+  await assertDirectory(root);
+  const privateDir = dirname(dbPath);
+  await assertDirectory(privateDir);
+  const stat = await lstat(dbPath).catch(() => undefined);
+  if (stat?.isSymbolicLink() || stat && !stat.isFile()) throw unsafe("Native database path is not a regular file.");
+}
+
+async function assertNoSymlinkAncestors(path: string): Promise<void> {
+  let current = resolve(path);
+  while (current !== dirname(current)) {
+    const stat = await lstat(current);
+    if (stat.isSymbolicLink()) throw unsafe("Session cache paths must not contain symbolic links.");
+    current = dirname(current);
+  }
+  const root = await lstat(current);
+  if (root.isSymbolicLink() || !root.isDirectory()) throw unsafe("Session cache root path is unsafe.");
+}
+
+async function removeTreeNoSymlinks(path: string): Promise<void> {
+  const stat = await lstat(path);
+  if (stat.isSymbolicLink()) throw unsafe("Refusing to remove a symbolic link in private session data.");
+  if (!stat.isDirectory()) {
+    await unlink(path);
+    return;
+  }
+  for (const name of await readdir(path)) await removeTreeNoSymlinks(join(path, name));
+  await rmdir(path);
+}
+
+async function newestMtimeNoSymlinks(path: string): Promise<number> {
+  const stat = await lstat(path);
+  if (stat.isSymbolicLink()) throw unsafe("Native session data contains a symbolic link.");
+  let newest = stat.mtimeMs;
+  if (stat.isDirectory()) {
+    for (const name of await readdir(path)) newest = Math.max(newest, await newestMtimeNoSymlinks(join(path, name)));
+  }
+  return newest;
+}
+
+async function readRegularJson(path: string): Promise<unknown> {
+  const handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0));
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size > MAX_RECORD_BYTES) return undefined;
+    return JSON.parse(await handle.readFile({ encoding: "utf8" })) as unknown;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function lockIsStale(path: string, mtimeMs: number): Promise<boolean> {
+  if (Date.now() - mtimeMs > LOCK_STALE_MS) {
+    const value = await readRegularJson(path).catch(() => undefined);
+    if (!isObject(value) || typeof value.pid !== "number" || !Number.isInteger(value.pid)) return true;
+    return !(await processIsAlive(value.pid));
+  }
+  return false;
+}
+
+function isWithin(path: string, root: string): boolean {
+  const resolved = resolve(path);
+  const base = resolve(root);
+  const rel = relative(base, resolved);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !resolve(base, rel).startsWith(`${base}${sep}..`);
+}
+
+function unsafe(message: string): Error {
+  return Object.assign(new Error(message), { name: "InferenceError", code: "provider_error", retryable: false });
+}
+
+function isUnsafe(error: unknown): boolean {
+  return isObjectLike(error) && error.name === "InferenceError";
+}
+
+function inferenceError(code: "cancelled" | "provider_unavailable", message: string, retryable = false): Error {
+  return Object.assign(new Error(message), { name: "InferenceError", code, retryable });
+}
+
+function errorCode(error: unknown): unknown {
+  if (!isObjectLike(error)) return undefined;
+  return error.code;
+}
+
+async function processIsAlive(pid: number): Promise<boolean> {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errorCode(error) !== "ESRCH";
+  }
+}
+
+function isObjectLike(value: unknown): value is Record<string, unknown> {
+  return (typeof value === "object" || typeof value === "function") && value !== null;
+}
+
+function ignoreMissing(error: unknown): void {
+  if (errorCode(error) !== "ENOENT") throw error;
+}
