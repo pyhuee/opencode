@@ -299,7 +299,6 @@ export async function withSession<T>(
       };
     };
 
-    const initialDbPath = active.dbPath;
     try {
       const result = await fn(await makePrepared());
       if (compactRequest && isUnavailable(result) && previous && !invalidated) {
@@ -319,8 +318,7 @@ export async function withSession<T>(
         await cache.removeNativePath(key, active.dbPath).catch(() => undefined);
       }
       if (ephemeral) {
-        await cache.removeNativePath(key, initialDbPath).catch(() => undefined);
-        if (active.dbPath !== initialDbPath) await cache.removeNativePath(key, active.dbPath).catch(() => undefined);
+        await cache.delete(key).catch(() => undefined);
       }
       if (compactRequest && !active.resume && !previous) await cache.removeNativePath(key, active.dbPath).catch(() => undefined);
     }

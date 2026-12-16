@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, type Stats } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { CompactionReport, ContextHandoff, HandoffEntry, TokenUsage } from "@windline/sdk";
@@ -13,6 +13,8 @@ const MAX_STRING = 1_048_576;
 const LOCK_WAIT_MS = 30_000;
 const LOCK_RETRY_MS = 25;
 const LOCK_STALE_MS = 2 * 60_000;
+const PRUNE_INTERVAL_MS = 5 * 60_000;
+const lastPruneAt = new Map<string, number>();
 
 export type SessionRecord = {
   dbPath: string;
@@ -73,14 +75,7 @@ export class SessionCache {
       await this.prune(key);
       return await fn();
     } finally {
-      const owned = await handle.stat().catch(() => undefined);
-      await handle.close().catch(() => undefined);
-      if (owned) {
-        const current = await lstat(lockPath).catch(() => undefined);
-        if (current && current.dev === owned.dev && current.ino === owned.ino && !current.isSymbolicLink()) {
-          await unlink(lockPath).catch(ignoreMissing);
-        }
-      }
+      await releaseLock(lockPath, handle);
     }
   }
 
@@ -174,31 +169,54 @@ export class SessionCache {
 
   async prune(exceptKey?: string): Promise<void> {
     await this.initialize();
+    const now = Date.now();
+    const lastPrune = lastPruneAt.get(this.sessionsDir);
+    if (lastPrune !== undefined && now - lastPrune < PRUNE_INTERVAL_MS) return;
+    lastPruneAt.set(this.sessionsDir, now);
+
     const recordsDir = join(this.sessionsDir, "records");
     for (const name of await readdir(recordsDir)) {
       if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
       const key = name.slice(0, -5);
-      if (key === exceptKey || await this.hasLock(key)) continue;
+      if (key === exceptKey) continue;
       const path = join(recordsDir, name);
       const stat = await lstat(path).catch(() => undefined);
       if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
-      const value = await readRegularJson(path).catch(() => undefined);
-      const record = parseRecord(value, this.nativeRoot(key));
-      const nativeMtime = await this.nativeTreeMtime(key).catch(() => 0);
-      const mostRecent = Math.max(stat.mtimeMs, record?.updatedAt ?? 0, nativeMtime);
-      const old = Date.now() - mostRecent > this.ttlMs || !record;
-      if (old) await this.delete(key);
+      const handle = await this.tryAcquire(this.lockPath(key));
+      if (!handle) continue;
+      try {
+        if (await this.recordIsOld(key, path)) await this.delete(key);
+      } finally {
+        await releaseLock(this.lockPath(key), handle);
+      }
     }
     const nativeDir = join(this.sessionsDir, "native");
     for (const name of await readdir(nativeDir)) {
-      if (!/^[a-f0-9]{64}$/.test(name) || name === exceptKey || await this.hasLock(name)) continue;
+      if (!/^[a-f0-9]{64}$/.test(name) || name === exceptKey) continue;
       const path = join(nativeDir, name);
       const stat = await lstat(path).catch(() => undefined);
       if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
-      const lastUsed = await this.nativeTreeMtime(name).catch(() => stat.mtimeMs);
-      if (Date.now() - lastUsed <= this.ttlMs) continue;
-      await removeTreeNoSymlinks(path);
+      const handle = await this.tryAcquire(this.lockPath(name));
+      if (!handle) continue;
+      try {
+        const current = await lstat(path).catch(() => undefined);
+        if (!current || current.isSymbolicLink() || !current.isDirectory()) continue;
+        const lastUsed = await this.nativeTreeMtime(name).catch(() => current.mtimeMs);
+        if (Date.now() - lastUsed > this.ttlMs) await removeTreeNoSymlinks(path);
+      } finally {
+        await releaseLock(this.lockPath(name), handle);
+      }
     }
+  }
+
+  private async recordIsOld(key: string, path: string): Promise<boolean> {
+    const stat = await lstat(path).catch(() => undefined);
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) return false;
+    const value = await readRegularJson(path).catch(() => undefined);
+    const record = parseRecord(value, this.nativeRoot(key));
+    const nativeMtime = await this.nativeTreeMtime(key).catch(() => 0);
+    const mostRecent = Math.max(stat.mtimeMs, record?.updatedAt ?? 0, nativeMtime);
+    return Date.now() - mostRecent > this.ttlMs || !record;
   }
 
   private async removeRecord(key: string): Promise<void> {
@@ -241,18 +259,12 @@ export class SessionCache {
     while (true) {
       if (signal?.aborted) throw inferenceError("cancelled", "Waiting for the OpenCode session lock was cancelled.");
       try {
-        const handle = await open(path,
-          fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
-          0o600);
-        await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }), "utf8");
-        await handle.sync();
-        return handle;
+        return await createLock(path);
       } catch (error) {
         if (errorCode(error) !== "EEXIST") throw error;
         const stat = await lstat(path).catch(() => undefined);
         if (stat?.isSymbolicLink() || stat && !stat.isFile()) throw unsafe("Session lock path is unsafe.");
-        if (stat && await lockIsStale(path, stat.mtimeMs)) {
-          await unlink(path).catch(ignoreMissing);
+        if (stat && await this.removeStaleLock(path, stat)) {
           continue;
         }
         if (Date.now() >= deadline) throw inferenceError("provider_unavailable", "The OpenCode session is already being used by another request.", true);
@@ -261,16 +273,28 @@ export class SessionCache {
     }
   }
 
-  private async hasLock(key: string): Promise<boolean> {
-    const path = this.lockPath(key);
-    const stat = await lstat(path).catch(() => undefined);
-    if (!stat) return false;
-    if (stat.isSymbolicLink() || !stat.isFile()) return true;
-    const value = await readRegularJson(path).catch(() => undefined);
-    if (isObjectLike(value) && typeof value.pid === "number" && Number.isInteger(value.pid)) {
-      return await processIsAlive(value.pid);
+  private async tryAcquire(path: string) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await createLock(path);
+      } catch (error) {
+        if (errorCode(error) !== "EEXIST") throw error;
+        const stat = await lstat(path).catch(() => undefined);
+        if (stat?.isSymbolicLink() || stat && !stat.isFile()) throw unsafe("Session lock path is unsafe.");
+        if (!stat) continue;
+        if (!await this.removeStaleLock(path, stat)) return undefined;
+      }
     }
-    return Date.now() - stat.mtimeMs <= LOCK_STALE_MS;
+    return undefined;
+  }
+
+  private async removeStaleLock(path: string, observed: Stats): Promise<boolean> {
+    if (!await lockIsStale(path, observed.mtimeMs)) return false;
+    const current = await lstat(path).catch(() => undefined);
+    if (!current || current.isSymbolicLink() || !current.isFile() || current.dev !== observed.dev || current.ino !== observed.ino) return false;
+    if (!await lockIsStale(path, current.mtimeMs)) return false;
+    await unlink(path).catch(ignoreMissing);
+    return true;
   }
 }
 
@@ -626,6 +650,37 @@ async function readRegularJson(path: string): Promise<unknown> {
     return JSON.parse(await handle.readFile({ encoding: "utf8" })) as unknown;
   } finally {
     await handle.close();
+  }
+}
+
+async function createLock(path: string) {
+  const handle = await open(path,
+    fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
+    0o600);
+  try {
+    await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }), "utf8");
+    await handle.sync();
+    return handle;
+  } catch (error) {
+    const owned = await handle.stat().catch(() => undefined);
+    await handle.close().catch(() => undefined);
+    if (owned) {
+      const current = await lstat(path).catch(() => undefined);
+      if (current && current.dev === owned.dev && current.ino === owned.ino && !current.isSymbolicLink()) {
+        await unlink(path).catch(ignoreMissing);
+      }
+    }
+    throw error;
+  }
+}
+
+async function releaseLock(path: string, handle: Awaited<ReturnType<typeof open>>): Promise<void> {
+  const owned = await handle.stat().catch(() => undefined);
+  await handle.close().catch(() => undefined);
+  if (!owned) return;
+  const current = await lstat(path).catch(() => undefined);
+  if (current && current.dev === owned.dev && current.ino === owned.ino && !current.isSymbolicLink()) {
+    await unlink(path).catch(ignoreMissing);
   }
 }
 
