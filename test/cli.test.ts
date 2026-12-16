@@ -1,0 +1,140 @@
+import { PassThrough } from "node:stream";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ModelInfo, PluginContext, PluginRunInvocation } from "@windline/sdk";
+import { runCli } from "../src/cli.js";
+
+const roots: string[] = [];
+const output = { stdout: [] as string[], stderr: [] as string[], prompt: "" };
+let logSpy: ReturnType<typeof spyOn> | undefined;
+let errorSpy: ReturnType<typeof spyOn> | undefined;
+let writeSpy: ReturnType<typeof spyOn> | undefined;
+
+function capture(): void {
+  output.stdout.length = 0;
+  output.stderr.length = 0;
+  output.prompt = "";
+  logSpy = spyOn(console, "log").mockImplementation((...values: unknown[]) => {
+    output.stdout.push(values.map(String).join(" "));
+  });
+  errorSpy = spyOn(console, "error").mockImplementation((...values: unknown[]) => {
+    output.stderr.push(values.map(String).join(" "));
+  });
+  writeSpy = spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
+    output.prompt += String(chunk);
+    return true;
+  });
+}
+
+function context(dataDir: string): PluginContext {
+  return {
+    name: "windline-opencode",
+    dataDir,
+    missingWantedScopes: [],
+    config: { providers: {} },
+    scopes: {
+      providers: () => [],
+      async call() { throw new Error("secret@1 must not be required by the CLI"); },
+    },
+  } as unknown as PluginContext;
+}
+
+function invocation(args: string[], pluginContext: PluginContext): PluginRunInvocation {
+  return { args, context: pluginContext, userId: "fixture-user", token: "fixture-token" } as PluginRunInvocation;
+}
+
+async function withStdin<T>(value: string, action: () => Promise<T>): Promise<T> {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "stdin");
+  const input = new PassThrough();
+  Object.defineProperty(process, "stdin", {
+    configurable: true,
+    enumerable: descriptor?.enumerable ?? true,
+    value: input,
+  });
+  input.end(value);
+  try {
+    return await action();
+  } finally {
+    if (descriptor) Object.defineProperty(process, "stdin", descriptor);
+  }
+}
+
+afterEach(async () => {
+  logSpy?.mockRestore();
+  errorSpy?.mockRestore();
+  writeSpy?.mockRestore();
+  logSpy = undefined;
+  errorSpy = undefined;
+  writeSpy = undefined;
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+describe("OpenCode plugin CLI", () => {
+  it("stores a stdin key locally, reports status, and logs out without requiring secret@1", async () => {
+    capture();
+    const root = await mkdtemp(join(tmpdir(), "windline-opencode-cli-"));
+    roots.push(root);
+    const pluginContext = context(join(root, "plugin-data"));
+    const secret = "cli-private-key-fixture-do-not-print";
+
+    const login = await withStdin(`${secret}\n`, () => runCli(invocation(["login", "openai"], pluginContext), async () => []));
+    expect(login).toBe(0);
+    expect(output.prompt).toContain("API key: ");
+    expect(output.stdout.join("\n")).toContain("Stored an API key for openai");
+    expect(output.stdout.join("\n") + output.stderr.join("\n") + output.prompt).not.toContain(secret);
+    expect(pluginContext.scopes.providers("secret@1")).toEqual([]);
+
+    const status = await runCli(invocation(["status", "--json"], pluginContext), async () => []);
+    expect(status).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!)).toEqual({ providers: [{ provider: "openai", configured: true }] });
+    expect(output.stdout.at(-1)).not.toContain(secret);
+
+    const logout = await runCli(invocation(["logout", "openai", "--json"], pluginContext), async () => []);
+    expect(logout).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!)).toEqual({ provider: "openai", loggedOut: true, deleted: true });
+    expect((await runCli(invocation(["status", "openai", "--json"], pluginContext), async () => []))).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!)).toEqual({ providers: [{ provider: "openai", configured: false }] });
+  });
+
+  it("prints help, renders model lists, and rejects unsupported syntax without echoing arguments", async () => {
+    capture();
+    const root = await mkdtemp(join(tmpdir(), "windline-opencode-cli-"));
+    roots.push(root);
+    const pluginContext = context(join(root, "plugin-data"));
+    const model: ModelInfo = {
+      provider: "windline-opencode",
+      id: "openai/example-model",
+      label: "Example Model",
+      supportsTools: true,
+      supportsStreaming: true,
+    };
+
+    expect(await runCli(invocation([], pluginContext), async () => [])).toBe(0);
+    expect(output.stdout.join("\n")).toContain("windline plugin opencode login <provider-id>");
+    expect(await runCli(invocation(["models"], pluginContext), async () => [model])).toBe(0);
+    expect(output.stdout.at(-1)).toBe("openai/example-model\tExample Model");
+    expect(await runCli(invocation(["models", "--json"], pluginContext), async () => [model])).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!)).toEqual([model]);
+
+    const credential = "must-not-be-accepted-as-argv";
+    expect(await runCli(invocation(["login", "openai", credential], pluginContext), async () => [])).toBe(2);
+    expect(output.stderr.at(-1)).toContain("Usage");
+    expect(output.stderr.at(-1)).not.toContain(credential);
+  });
+
+  it("uses safe generic errors for catalog failures", async () => {
+    capture();
+    const root = await mkdtemp(join(tmpdir(), "windline-opencode-cli-"));
+    roots.push(root);
+    const pluginContext = context(join(root, "plugin-data"));
+    const secret = "private-provider-response-key";
+    const result = await runCli(invocation(["models"], pluginContext), async () => {
+      throw { code: "provider_error", message: `response included ${secret}`, retryable: false };
+    });
+    expect(result).toBe(1);
+    expect(output.stderr.join("\n")).toBe("OpenCode command failed.");
+    expect(output.stderr.join("\n")).not.toContain(secret);
+  });
+});
