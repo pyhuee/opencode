@@ -16,6 +16,7 @@ import type {
   PluginContext,
   ProviderCapabilities,
   ReasoningEffort,
+  SettingsPatch,
   ToolResult,
 } from "@windline/sdk";
 import { resolveAuth } from "./auth.js";
@@ -149,6 +150,8 @@ function validToolFailure(code: ToolResult["errorCode"], message: string, cancel
 export class OpenCodeRuntime {
   private context?: PluginContext;
   private config: RuntimeConfig = {};
+  private handoffTokenCapOverride?: number;
+  private acceptingRuns = true;
   private closed = false;
   private nativeRegistry?: Promise<NativeTool[]>;
   private readonly activeControllers = new Set<AbortController>();
@@ -156,9 +159,36 @@ export class OpenCodeRuntime {
 
   async open(context: PluginContext): Promise<void> {
     this.context = context;
-    this.config = configFrom(context);
+    this.config = structuredClone(configFrom(context));
     this.nativeRegistry = undefined;
     this.closed = false;
+  }
+
+  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+    return {
+      handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? 16_000,
+      handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
+      enabled: this.acceptingRuns,
+    };
+  }
+
+  applySettings(patch: SettingsPatch): void {
+    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+      throw new TypeError("Unsupported runtime setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
+      (typeof patch.handoffTokenCap !== "number" || !Number.isSafeInteger(patch.handoffTokenCap) || patch.handoffTokenCap < 1_024 || patch.handoffTokenCap > 64_000)) {
+      throw new TypeError("Invalid handoff token cap.");
+    }
+    if (Object.hasOwn(patch, "enabled") && patch.enabled !== undefined && typeof patch.enabled !== "boolean") {
+      throw new TypeError("Invalid enabled setting.");
+    }
+    if (Object.hasOwn(patch, "handoffTokenCap")) {
+      this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
+    }
+    if (Object.hasOwn(patch, "enabled")) {
+      this.acceptingRuns = patch.enabled === undefined ? true : patch.enabled as boolean;
+    }
   }
 
   async close(): Promise<void> {
@@ -304,6 +334,7 @@ export class OpenCodeRuntime {
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools === true) this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
+      if (!this.acceptingRuns) throw new OpenCodeError("provider_unavailable", "New OpenCode inference runs are disabled in provider settings.");
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
       controller = this.makeController(options.signal);
       const compiledTools = new Map(toolSpecs.map((spec) => [spec.name, compileSchema(spec.inputSchema)]));
@@ -395,7 +426,7 @@ export class OpenCodeRuntime {
   ): Promise<InferenceRunResult> {
     const auth = await waitForAbort(resolveAuth(this.context!, req.model), signal);
     if (signal.aborted) return { reason: "cancelled", text: "" };
-    const sessionConfig = withConfig(this.config);
+    const sessionConfig = withConfig({ ...this.config, handoffTokenCap: this.settingsValues().handoffTokenCap });
     const nativeTools = req.allowNativeTools && options.requestApproval ? await waitForAbort(this.enabledNativeTools(), signal) : [];
     const enabled = nativeTools.map((tool) => tool.name);
     const sessionOptions: InferenceRunOptions = options.tools
@@ -618,7 +649,7 @@ export class OpenCodeRuntime {
         req,
         opts: { signal: controller.signal },
         authKey: auth.fingerprint,
-        config: withConfig(this.config),
+        config: withConfig({ ...this.config, handoffTokenCap: this.settingsValues().handoffTokenCap }),
         nativeTools: (await waitForAbort(this.enabledNativeTools(), controller.signal)).map((tool) => tool.name),
       }, async (session) => {
         if (!session.resume) return { status: "unavailable" } as const;

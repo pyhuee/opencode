@@ -2,7 +2,11 @@
   "name": "windline-opencode",
   "shortname": "opencode",
   "entry": "src/index.ts",
-  "provides": ["inference@1"],
+  "provides": ["inference@1", "settings@1"],
+  "permissions": [
+    "settings.providers.windline-opencode.read",
+    "settings.providers.windline-opencode.write"
+  ],
   "want": ["secret@1"],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

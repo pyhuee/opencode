@@ -53,6 +53,10 @@ apiKeyEnv = "OPENAI_API_KEY"
 
 `apiKeyEnv` names a variable in the process that starts Core. `apiKey` is stored literally in Windline config. `apiKeySecret` refers to a Windline secret as `secret:<id>` or `secret:<id>:<secret-provider>`. A configured `baseURL` must use HTTPS (or HTTP on loopback) and cannot contain credentials, a query, or a fragment. When set, the provider key is sent to that endpoint.
 
+## Runtime settings
+
+The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active runs and model discovery continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-opencode/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-opencode.read` and `settings.providers.windline-opencode.write`, delegated to this provider. API keys, provider auth settings, and isolation paths are not exposed by `settings@1`.
+
 The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not import host OpenCode credentials. `secret@1` is used only for `apiKeySecret`.
 
 The `login` command reads the key from hidden terminal input or stdin, never from an argument. It stores plaintext JSON in the plugin data directory's `auth/` folder. The folder uses mode `0700` and the key file `0600`; the stored key is not encrypted. A literal `apiKey` in `config.toml` is also plaintext. Use `apiKeyEnv` or `apiKeySecret` when you do not want the key in config.
