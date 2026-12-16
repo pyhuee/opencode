@@ -1,10 +1,10 @@
 # @windline/opencode
 
-`windline-opencode` provides Windline's `inference@1` scope through the Promise API in `@opencode/sdk` 2.5.1. Each provider job runs OpenCode in an isolated Bun child with a private database under the plugin data directory. The adapter does not launch the OpenCode CLI, use its account database, or connect to a shared OpenCode server.
+`windline-opencode` provides Windline's `inference@1` scope through the Promise API in `@opencode/sdk` 2.5.1. Each job runs OpenCode in an isolated Bun child with a private database under the plugin data directory. The adapter does not launch the OpenCode CLI or use its account database, global config, or shared server.
 
 ## Local setup
 
-This checkout expects the sibling `../core` and `../agent` repositories. Build the Core SDK and install the three checkouts:
+This checkout expects sibling `../core` and `../agent` repositories. Build the Core SDK and install the three checkouts:
 
 ```sh
 (cd ../core && bun install && bun run build:sdk)
@@ -12,7 +12,7 @@ This checkout expects the sibling `../core` and `../agent` repositories. Build t
 bun install
 ```
 
-Install both plugins in a separate Windline home. Run these commands from this repository root:
+Install both plugins in a separate Windline home. Run from this repository root:
 
 ```sh
 export WINDLINE_HOME="$(mktemp -d /var/tmp/windline-opencode-home.XXXXXX)"
@@ -24,7 +24,7 @@ ln -s "$(cd ../agent && pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-agen
 ln -s "$(pwd)/node_modules" "$WINDLINE_HOME/plugins/windline-opencode/node_modules"
 ```
 
-Core discovers plugins in directories under `plugins/`. The links let each copied plugin use dependencies installed in its sibling checkout. Create `config.toml` before validating a new home.
+Core discovers plugins under `plugins/`. The links let each copied plugin use dependencies from its checkout. Validate the new home:
 
 ```sh
 bun ../core/bin/windline.ts config validate
@@ -33,9 +33,9 @@ bun ../core/bin/windline.ts plugin list
 
 ## Provider configuration and credentials
 
-The plugin config is under `[windline-opencode]` in `$WINDLINE_HOME/config.toml`. `handoffTokenCap` defaults to 16,000 tokens and accepts values from 1,024 to 64,000. `sessionCacheTtlDays` defaults to 30 days and accepts values from 1 to 365.
+Plugin settings go under `[windline-opencode]` in `$WINDLINE_HOME/config.toml`. `handoffTokenCap` defaults to 16,000 tokens (range 1,024–64,000); `sessionCacheTtlDays` defaults to 30 days (range 1–365).
 
-Credentials are configured per OpenCode provider ID. Choose at most one key source for each provider:
+Credentials are configured per OpenCode provider ID. Use at most one key source per provider:
 
 ```toml
 [windline-opencode]
@@ -44,42 +44,48 @@ sessionCacheTtlDays = 30
 
 [windline-opencode.providers.openai]
 apiKeyEnv = "OPENAI_API_KEY"
-baseURL = "https://gateway.example/v1"
-# Use one of these instead of apiKeyEnv when appropriate:
+# Optional: uncomment only when intentionally routing this provider to an endpoint you trust.
+# baseURL = "https://gateway.example/v1"
+# Instead of apiKeyEnv, you may use one of these:
 # apiKey = "<provider-api-key>"
 # apiKeySecret = "secret:<id>" # Or secret:<id>:<secret-provider> through secret@1.
 ```
 
-`apiKeyEnv` names an environment variable in the process that starts Core. It does not contain the key. `apiKeySecret` refers to a Windline secret using `secret:<id>` or `secret:<id>:<secret-provider>`. `apiKey` places the key in Windline config. `baseURL` applies to that provider; it must use HTTPS, or HTTP on loopback, and cannot include credentials, a query, or a fragment.
+`apiKeyEnv` names a variable in the process that starts Core. `apiKey` is stored literally in Windline config. `apiKeySecret` refers to a Windline secret as `secret:<id>` or `secret:<id>:<secret-provider>`. A configured `baseURL` must use HTTPS (or HTTP on loopback) and cannot contain credentials, a query, or a fragment. When set, the provider key is sent to that endpoint.
 
-The plugin uses only the credential configured for the selected provider or a key stored by its own `login` command. It does not import credentials from the host OpenCode account, the OpenCode CLI, or another configured provider. `secret@1` is used only when `apiKeySecret` is configured. `login` stores a local key directly and does not require `secret@1` or OAuth.
+The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not import host OpenCode credentials. `secret@1` is used only for `apiKeySecret`.
 
-## OpenCode provider commands
+The `login` command reads the key from hidden terminal input or stdin, never from an argument. It stores plaintext JSON in the plugin data directory's `auth/` folder. The folder uses mode `0700` and the key file `0600`; the stored key is not encrypted. A literal `apiKey` in `config.toml` is also plaintext. Use `apiKeyEnv` or `apiKeySecret` when you do not want the key in config.
 
-Core dispatches provider commands by the plugin short name `opencode`:
+## OpenCode provider commands and model selection
+
+Core dispatches provider commands by the short name `opencode`:
 
 ```sh
 bun ../core/bin/windline.ts plugin opencode models
-bun ../core/bin/windline.ts plugin opencode login openai
 bun ../core/bin/windline.ts plugin opencode status openai --json
 bun ../core/bin/windline.ts plugin opencode logout openai --json
+# Alternative to configuring a key source for this provider:
+bun ../core/bin/windline.ts plugin opencode login openai
 ```
 
-`login` requires a provider ID. It reads the key from stdin. In a terminal, input is hidden; when stdin is piped, it reads the first line. A key passed as a command argument is rejected. The key is stored under the plugin data directory in `auth/`; the directory has mode `0700` and the key file has mode `0600`. If config already defines a key source for that provider, `login` refuses to replace it.
+`models` returns the SDK 2.5.1 bundled catalog after provider plugins activate. The SDK is created with `models.fetch: false`, so discovery does not refresh the catalog over the network. A listed model may still need credentials, be unavailable, or have no remaining quota. Free catalog entries and their upstream limits can change.
 
-`status [provider-id] --json` reports whether each selected provider has a usable configured or locally stored credential. It never includes key material:
+Model IDs use the exact form `provider/model` or `provider/model#variant`, with provider and model IDs from `models`. For example, the pinned free model is `opencode/deepseek-v4.1-flash-free`. An explicit `#variant` selects that catalog variant and cannot be combined with a reasoning effort. When an effort is requested, the adapter chooses the next supported level at or above it; if the request exceeds the model's highest supported level, it uses that highest level. If the catalog exposes no recognized effort variants, the request has no effect and the result omits `effortUsed`.
+
+Windline's `fast` flag is accepted but does not select a paid tier or otherwise alter the OpenCode request. To use another tier, select that model explicitly and configure the provider's credentials.
+
+`status [provider-id] --json` reports whether a configured or locally stored credential is available without exposing key material:
 
 ```json
 {"providers":[{"provider":"openai","configured":true}]}
 ```
 
-`logout [provider-id] --json` removes only locally stored keys. With a provider ID, the result is `{"provider":"openai","loggedOut":true,"deleted":true}`. Without one, it removes all locally stored keys and returns `{"loggedOut":true,"removed":1}`. Configured keys and secrets are not changed; a provider can remain configured after logout if its config credential still resolves.
-
-Check `models` before selecting a model. The free model pinned in the live test and observed in the OpenCode 2.5.1 capture is `opencode/deepseek-v4.1-flash-free`. The model list and free usage limits are controlled upstream and can change. The adapter does not silently select a replacement when a requested model is missing or unavailable.
+`logout [provider-id] --json` removes only plugin-local keys. Without a provider ID, it removes all locally stored keys. Configured keys and secrets are not changed.
 
 ## Agent CLI and permissions
 
-Core checks permissions at call time; manifest declarations do not grant access. The Agent CLI runs as Core's `root` user and signs a delegation for `plugin:windline-agent`. Attach that plugin principal to a service user. Grant the permissions below to both `root` and the service user: Agent operations check the delegated user and calling plugin, and inference calls from Agent use the plugin principal.
+Core checks permissions at call time; manifest declarations do not grant access. Agent CLI operations run as Core's `root` user and inference calls use the `plugin:windline-agent` principal. Attach that principal to a service user and grant both the service user and `root`:
 
 ```text
 agent.projects.read
@@ -91,7 +97,7 @@ inference.run
 inference.providers.windline-opencode.run
 ```
 
-The following example provisions those grants in the selected Windline home. Run it from this checkout after installing the sibling Core package:
+This provisions those grants in the selected Windline home:
 
 ```sh
 bun - <<'TS'
@@ -106,15 +112,9 @@ try {
   if (core.permissions.resolvePrincipal("plugin:windline-agent") !== service.id) {
     core.permissions.attachPrincipal("plugin:windline-agent", service.id);
   }
-
   const grants = [
-    "agent.projects.read",
-    "agent.projects.write",
-    "agent.sessions.create",
-    "agent.sessions.*",
-    "inference.models.read",
-    "inference.run",
-    "inference.providers.windline-opencode.run",
+    "agent.projects.read", "agent.projects.write", "agent.sessions.create", "agent.sessions.*",
+    "inference.models.read", "inference.run", "inference.providers.windline-opencode.run",
   ];
   for (const permission of grants) {
     core.permissions.grantUserPermission(service.id, permission);
@@ -126,7 +126,7 @@ try {
 TS
 ```
 
-List the models, then create a project and session with the provider and exact model selected. A project workspace path is metadata; it does not give the model file access. This example asks a prompt that needs no workspace tools:
+List models, then create a project and session with the provider and exact model. A workspace path is metadata; it does not grant the model filesystem access. This example needs no workspace tools:
 
 ```sh
 bun ../core/bin/windline.ts plugin opencode models
@@ -144,21 +144,21 @@ Reply with exactly READY again.
 EOF
 ```
 
-`session resume` reads one follow-up message per line and exits on EOF. The OpenCode native shell, filesystem, and Code agent tools are disabled. Repository inspection requires Windline tools to be registered for the Agent run; the Agent passes their specifications and calls to inference in `opts.tools`, and this adapter routes them through Windline's tool bridge.
+`session resume` reads one follow-up per line and exits on EOF. OpenCode's shell, filesystem, and Code agent tools are disabled. Windline tools are available only when registered for the Agent run and are mediated through Core's `tools@1` provider and its permissions.
 
-## Session history, tools, and compaction
+## Sessions, media, and compaction
 
-OpenCode's native session is an internal cache under the plugin data directory. The adapter reuses it only when the model, workspace, system prompt, tool definitions, and handoff transcript still match. A compatible session continues with OpenCode's native history. If the cache is missing, expired, or incompatible, the adapter creates a new session and imports selected whole entries from the Windline handoff in transcript order. The default history cap is 16,000 tokens, configurable with `handoffTokenCap` from 1,024 to 64,000. Selection also respects the model context window and leaves room for the new input. Omitted entry IDs are listed in the handoff header. Earlier content is labeled as untrusted history; old attachment bytes are not replayed, and prior attachments are represented by labels. Current-turn attachment bytes are resolved only when needed.
+The adapter resumes an OpenCode session only when its model, workspace, system prompt, tool definitions, and Windline handoff still match. Otherwise it starts a new native session and imports selected whole handoff entries in transcript order. The history cap defaults to 16,000 tokens and is bounded by the model context window, leaving room for new input. Omitted entry IDs are listed in the handoff header; imported history is marked untrusted. Earlier attachment bytes are not replayed and appear only as labels.
 
-Each provider job runs in its own Bun IPC child with a private SQLite database. OpenCode project discovery, instruction files, automations, built-in tools, and automatic and background compaction are disabled. Windline tools are exposed only when the caller supplies them through `opts.tools`; calls continue through Core and the `tools@1` provider's permissions. The provider reports `canDisableNativeTools: true`, `nativeToolsDisabled: true`, and an empty `unmediatedNativeTools` list. It does not offer OpenCode shell, file, or `code` agent tools.
+Current-turn image and file attachments are forwarded as MIME-typed data URIs. Each attachment is limited to 20 MiB. The model and provider must support the attachment's media type; `supportsImages` reflects image input advertised in the catalog. Only current-turn media bytes are sent.
 
-The provider supports structured output by adding a JSON-only instruction and the requested schema to the prompt. It parses the response as JSON and validates the value against the schema with JSON Schema 2020 validation. Invalid JSON or a value that does not match the schema returns a provider error. This checks model output; it does not make an upstream model follow the schema.
+OpenCode project discovery, instruction files, automations, built-in tools, and automatic/background compaction are disabled. The provider supports structured output by asking for JSON matching the supplied schema, then parsing and validating the response with JSON Schema 2020. Invalid JSON or schema mismatches return a provider error; the schema does not guarantee upstream model compliance.
 
-The provider advertises native compaction support and disables OpenCode's automatic compaction. An explicit compaction runs on the cached native session and reports `owner: "harness"`, provider `windline-opencode`, and the last seen handoff entry as its boundary. When OpenCode returns readable summary text, that text is included in the report. If the native compaction is opaque, the report uses `summary: null` and does not trigger a second summarization request. A matching `windline-opencode` compaction lets the same native session continue; a different or incompatible compaction cannot be used as a cache match, so the adapter rebuilds from the caller's handoff under the history budget.
+Explicit native compaction uses a compatible cached session and a built-in instruction to summarize earlier conversation. It reports `owner: "harness"`, provider `windline-opencode`, and the last seen handoff entry as its boundary. If OpenCode returns no readable summary, the report has `summary: null`; the adapter does not make a second summarization request. Caller-supplied compaction instructions are unsupported and make compaction unavailable. A matching Windline compaction can continue in the same native session; an incompatible one rebuilds from the handoff under the history budget.
 
-## Tests
+## Testing
 
-The offline suite uses temporary Windline homes and a loopback OpenAI-compatible fixture. Set the default home, temporary directory, and all XDG locations to scratch paths before running it. Core requires a `config.toml` file in the selected home:
+The offline suite uses temporary Windline homes and a loopback OpenAI-compatible fixture. It does not need a provider account or contact an external model endpoint. Set the home, temporary directory, and XDG paths to scratch locations; Core also requires `config.toml` in the selected home:
 
 ```sh
 scratch="$(mktemp -d /var/tmp/windline-opencode-tests.XXXXXX)"
@@ -179,20 +179,13 @@ export XDG_DATA_DIRS="$scratch/data-dirs"
 (cd ../core && bun run build:sdk)
 bun run typecheck
 bun test
+```
 
-# The live test is opt-in and uses the pinned free model if it is in the catalog.
+Live tests are opt-in and send requests to the pinned free model. They require that the model appears in the catalog and that its upstream service is reachable; listing it does not establish quota or availability. No login is needed for this pinned model. The live compaction case needs both flags:
+
+```sh
 WINDLINE_OPENCODE_LIVE=1 bun test test/live.test.ts
-# Set both flags to include the additional native compaction case.
 WINDLINE_OPENCODE_LIVE=1 WINDLINE_OPENCODE_LIVE_COMPACT=1 bun test test/live.test.ts
 ```
 
-The live test may use upstream free quota.
-
-The adapter must not read, write, or migrate the host OpenCode database or global OpenCode config.
-
-## Limits
-
-- OpenCode's model catalog and free usage limits can change or be rate-limited. The adapter does not choose a fallback model.
-- Native OpenCode shell, filesystem, and Code agent tools are disabled. Tool access must be supplied and mediated by Windline.
-- Provider credentials come only from the selected provider's explicit config, its configured environment variable or secret reference, or the plugin-local `login` file. Host OpenCode login and shared service state are not used.
-- This adapter embeds the OpenCode 2.5.1 Promise SDK. It does not implement ACP or shell out to the OpenCode CLI.
+Free usage can be rate-limited. A provider `429` is returned as a rate-limit error; the adapter does not automatically retry it.
