@@ -54,13 +54,17 @@ export async function currentInput(
     return { text: text.join("\n"), files };
   }
 
-  if (!Array.isArray(req.messages) || req.messages.length === 0) {
+  if (!Array.isArray(req.messages)) {
     throw inferenceError("invalid_request", "Provide exactly one of messages or handoff.");
   }
-  const last = req.messages.at(-1);
-  if (!last) throw inferenceError("invalid_request", "A one-shot inference request needs at least one message.");
+  const messages = oneShotMessages(req.messages);
+  const last = messages.at(-1);
+  if (!last) throw inferenceError("invalid_request", "A one-shot inference request needs a usable message.");
   const files: Prompt["files"] = [];
   const rawText = await messageParts(last, files);
+  if (!rawText.trim() && files.length === 0) {
+    throw inferenceError("invalid_request", "The one-shot input has no supported content.");
+  }
   const labeledText = last.role === "user" ? rawText : `[One-shot message; role=${last.role}]\n${rawText}`;
   const text = last.untrusted ? untrusted(labeledText) : labeledText;
   return { text, files };
@@ -83,7 +87,7 @@ export function historicalMessageText(message: InferenceMessage): string {
 
 export async function oneShotHistory(req: InferenceRunRequest): Promise<Prompt["history"]> {
   if (!req.messages) return undefined;
-  const prior = req.messages.slice(0, -1);
+  const prior = oneShotMessages(req.messages).slice(0, -1);
   const history: NonNullable<Prompt["history"]> = [];
   for (const message of prior) {
     if (message.role === "system" && !message.untrusted) continue;
@@ -91,6 +95,10 @@ export async function oneShotHistory(req: InferenceRunRequest): Promise<Prompt["
     if (text) history.push({ role: message.role === "assistant" ? "assistant" : "user", text });
   }
   return history.length ? history : undefined;
+}
+
+function oneShotMessages(messages: readonly InferenceMessage[]): InferenceMessage[] {
+  return messages.filter((message) => message.role !== "system" || message.untrusted);
 }
 
 async function messageParts(message: InferenceMessage, files: Prompt["files"]): Promise<string> {

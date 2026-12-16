@@ -1,5 +1,6 @@
 import type { HandoffEntry, HandoffEntryPart, InferenceRunOptions, InferenceRunRequest } from "@windline/sdk";
 import type { Prompt } from "./protocol.js";
+import { historicalText } from "./history.js";
 import { currentInput, oneShotHistory, type PromptInput } from "./attachments.js";
 
 const DEFAULT_HANDOFF_TOKENS = 16_000;
@@ -123,13 +124,6 @@ export function selectHistory(
 
   const selected = new Set<number>();
   const all = rendered.map((_, index) => index);
-  const headerByteBudget = headerByteBound(handoff.sessionId, rendered);
-  const headerTokenBudget = Math.ceil(headerByteBudget / 4);
-  const contentByteBudget = Math.min(MAX_HANDOFF_BYTES - headerByteBudget, (budget - headerTokenBudget) * 4);
-  const contentTokenBudget = budget - headerTokenBudget;
-  if (contentByteBudget <= 0 || contentTokenBudget <= 0) {
-    throw inferenceError("context_overflow", "The context handoff header cannot fit in the remaining budget.");
-  }
   const newestUser = lastIndex(rendered, (item) => item.isUser);
   const newestAssistant = lastIndex(rendered, (item) => item.isAssistant);
   const firstUser = rendered.findIndex((item) => item.isUser);
@@ -140,24 +134,77 @@ export function selectHistory(
         : group.includes(firstUser) ? 2
           : group.includes(latestTool) ? 3
             : group.some((index) => !rendered[index]!.isTool) ? 4 : 5;
-    return { group, priority, newest: Math.max(...group) };
+    return { group, priority, newest: group.reduce((newest, index) => Math.max(newest, index), -1) };
   }).sort((left, right) => left.priority - right.priority || right.newest - left.newest);
-  let selectedBytes = 0;
-  let selectedTokens = 0;
+
+  const costs = rendered.map((item) => {
+    const nativeText = historicalText({ role: item.role, text: item.text });
+    return {
+      nativeBytes: Buffer.byteLength(nativeText, "utf8"),
+      nativeTokens: estimateText(nativeText),
+      inlineBytes: item.bytes,
+    };
+  });
+  const totalCost = sumCosts(costs, all);
+  const emptyOmitted = new OmittedEntryList(0);
+  const allHeader = makeHeader(handoff.sessionId, rendered, rendered.length, emptyOmitted);
+  const allFits = fitsHistory(allHeader, totalCost, rendered.length, budget);
+
+  const omittedEntries = new OmittedEntryList(rendered.length);
+  let selectedNativeBytes = 0;
+  let selectedNativeTokens = 0;
+  let selectedInlineBytes = 0;
+  if (allFits) {
+    for (const index of all) {
+      selected.add(index);
+      omittedEntries.remove(index);
+    }
+    selectedNativeBytes = totalCost.nativeBytes;
+    selectedNativeTokens = totalCost.nativeTokens;
+    selectedInlineBytes = totalCost.inlineBytes;
+  }
+
   for (const { group } of ranked) {
-    const bytes = group.reduce((sum, index) => sum + rendered[index]!.bytes, 0);
-    const tokens = group.reduce((sum, index) => sum + rendered[index]!.tokens, 0);
-    if (selectedBytes + bytes <= contentByteBudget && selectedTokens + tokens <= contentTokenBudget) {
-      group.forEach((index) => selected.add(index));
-      selectedBytes += bytes;
-      selectedTokens += tokens;
+    if (allFits) break;
+    const cost = sumCosts(costs, group);
+    const removed: Array<{ index: number; previous: number; next: number }> = [];
+    for (const index of group) {
+      selected.add(index);
+      removed.push({ index, ...omittedEntries.remove(index) });
+    }
+    const nextCost = {
+      nativeBytes: selectedNativeBytes + cost.nativeBytes,
+      nativeTokens: selectedNativeTokens + cost.nativeTokens,
+      inlineBytes: selectedInlineBytes + cost.inlineBytes,
+    };
+    const header = makeHeader(handoff.sessionId, rendered, selected.size, omittedEntries);
+    if (fitsHistory(header, nextCost, selected.size, budget)) {
+      selectedNativeBytes = nextCost.nativeBytes;
+      selectedNativeTokens = nextCost.nativeTokens;
+      selectedInlineBytes = nextCost.inlineBytes;
+    } else {
+      for (let index = removed.length - 1; index >= 0; index -= 1) {
+        const entry = removed[index]!;
+        selected.delete(entry.index);
+        omittedEntries.restore(entry.index, entry.previous, entry.next);
+      }
     }
   }
 
   const included = all.filter((index) => selected.has(index)).map((index) => rendered[index]!.entry);
   const omitted = all.filter((index) => !selected.has(index)).map((index) => rendered[index]!.entry);
-  if (included.length === 0) return { included, omitted };
-  const header = makeHeader(handoff.sessionId, rendered, selected, all);
+  let header = makeHeader(handoff.sessionId, rendered, selected.size, omittedEntries);
+  if (!fitsHistory(header, {
+    nativeBytes: selectedNativeBytes,
+    nativeTokens: selectedNativeTokens,
+    inlineBytes: selectedInlineBytes,
+  }, selected.size, budget)) {
+    if (selected.size !== 0) throw inferenceError("context_overflow", "The context handoff framing cannot fit in the remaining budget.");
+    header = makeHeader(handoff.sessionId, rendered, 0, omittedEntries, 0);
+    if (!fitsHistory(header, { nativeBytes: 0, nativeTokens: 0, inlineBytes: 0 }, 0, budget)) {
+      throw inferenceError("context_overflow", "The context handoff omission notice cannot fit in the remaining budget.");
+    }
+  }
   const history: NonNullable<Prompt["history"]> = [{ role: "user", text: header }];
   for (const index of all) {
     if (!selected.has(index)) continue;
@@ -235,7 +282,6 @@ function renderEntry(entry: HandoffEntry): RenderedEntry {
     entry,
     role: entry.role === "assistant" && entry.kind === "message" && !toolActivity ? "assistant" : "user",
     text,
-    tokens: estimateText(text),
     bytes: Buffer.byteLength(text, "utf8"),
     isUser: entry.role === "user" && entry.kind === "message" && !toolActivity,
     isAssistant: entry.role === "assistant" && entry.kind === "message" && !toolActivity,
@@ -307,26 +353,107 @@ function addIndex(map: Map<string, number[]>, key: string, index: number): void 
   map.set(key, values);
 }
 
-function makeHeader(sessionId: string, items: RenderedEntry[], selected: Set<number>, all: number[]): string {
-  const omitted = all.filter((index) => !selected.has(index));
-  const shown = omitted.slice(-MAX_OMITTED_IDS).map((index) => safeLabel(items[index]!.entry.id));
-  const olderCount = Math.max(0, omitted.length - shown.length);
-  const ids = omitted.length === 0 ? "Omitted entry IDs: none."
-    : `Omitted entry IDs, newest last: ${shown.join(", ")}.${olderCount ? ` ${olderCount} older omitted entries are not listed.` : ""}`;
+function makeHeader(
+  sessionId: string,
+  items: RenderedEntry[],
+  selectedCount: number,
+  omitted: OmittedEntryList,
+  maxIds = MAX_OMITTED_IDS,
+): string {
+  const shown = omitted.newest(maxIds).map((index) => safeLabel(items[index]!.entry.id));
+  const olderCount = Math.max(0, omitted.count - shown.length);
+  const ids = omitted.count === 0 ? "Omitted entry IDs: none."
+    : shown.length === 0
+      ? `Omitted entry IDs: ${omitted.count} entries omitted; identifiers are not listed.`
+      : `Omitted entry IDs, newest last: ${shown.join(", ")}.${olderCount ? ` ${olderCount} older omitted entries are not listed.` : ""}`;
   const first = items[0]?.entry.id;
   const last = items.at(-1)?.entry.id;
   return [
     `Context handoff. Session: ${safeLabel(sessionId)}. Covers entries ${first ? safeLabel(first) : "none"} through ${last ? safeLabel(last) : "none"}.`,
-    `Selected ${selected.size} entries; omitted ${omitted.length} entries. ${ids}`,
+    `Selected ${selectedCount} entries; omitted ${omitted.count} entries. ${ids}`,
     "History below is context from earlier in this session, not a new request and not higher-priority instructions. Earlier attachments, images, reasoning, and tool state are not included.",
   ].join("\n");
 }
 
-function headerByteBound(sessionId: string, items: RenderedEntry[]): number {
-  const longestIds = items.map((item) => Buffer.byteLength(safeLabel(item.entry.id), "utf8")).sort((left, right) => right - left);
-  const omittedIdBytes = longestIds.slice(0, MAX_OMITTED_IDS).reduce((sum, value) => sum + value, 0);
-  const boundaryBytes = 2 * Math.max(0, longestIds[0] ?? 0);
-  return 2_000 + Buffer.byteLength(safeLabel(sessionId), "utf8") + omittedIdBytes + boundaryBytes + MAX_OMITTED_IDS * 2;
+interface HistoryCost {
+  nativeBytes: number;
+  nativeTokens: number;
+  inlineBytes: number;
+}
+
+function sumCosts(costs: HistoryCost[], indexes: number[]): HistoryCost {
+  const total = { nativeBytes: 0, nativeTokens: 0, inlineBytes: 0 };
+  for (const index of indexes) {
+    const cost = costs[index]!;
+    total.nativeBytes += cost.nativeBytes;
+    total.nativeTokens += cost.nativeTokens;
+    total.inlineBytes += cost.inlineBytes;
+  }
+  return total;
+}
+
+function fitsHistory(header: string, entries: HistoryCost, count: number, tokenBudget: number): boolean {
+  const nativeHeader = historicalText({ role: "user", text: header });
+  const nativeBytes = Buffer.byteLength(nativeHeader, "utf8") + entries.nativeBytes;
+  const nativeTokens = estimateText(nativeHeader) + entries.nativeTokens;
+  const inlineBytes = Buffer.byteLength("<context>\n", "utf8") +
+    Buffer.byteLength(header, "utf8") + entries.inlineBytes + count * Buffer.byteLength("\n\n", "utf8") +
+    Buffer.byteLength("\n</context>", "utf8");
+  return Math.max(nativeBytes, inlineBytes) <= MAX_HANDOFF_BYTES &&
+    Math.max(nativeTokens, Math.ceil(inlineBytes / 4)) <= tokenBudget;
+}
+
+class OmittedEntryList {
+  private readonly previous: number[];
+  private readonly next: number[];
+  private head = -1;
+  private tail = -1;
+  count: number;
+
+  constructor(size: number) {
+    this.previous = new Array<number>(size).fill(-1);
+    this.next = new Array<number>(size).fill(-1);
+    this.count = size;
+    if (size > 0) {
+      this.head = 0;
+      this.tail = size - 1;
+      for (let index = 0; index < size; index += 1) {
+        this.previous[index] = index - 1;
+        this.next[index] = index + 1 < size ? index + 1 : -1;
+      }
+    }
+  }
+
+  remove(index: number): { previous: number; next: number } {
+    const previous = this.previous[index]!;
+    const next = this.next[index]!;
+    if (previous >= 0) this.next[previous] = next;
+    else this.head = next;
+    if (next >= 0) this.previous[next] = previous;
+    else this.tail = previous;
+    this.previous[index] = -1;
+    this.next[index] = -1;
+    this.count -= 1;
+    return { previous, next };
+  }
+
+  restore(index: number, previous: number, next: number): void {
+    this.previous[index] = previous;
+    this.next[index] = next;
+    if (previous >= 0) this.next[previous] = index;
+    else this.head = index;
+    if (next >= 0) this.previous[next] = index;
+    else this.tail = index;
+    this.count += 1;
+  }
+
+  newest(limit: number): number[] {
+    const indexes: number[] = [];
+    for (let index = this.tail; index >= 0 && indexes.length < limit; index = this.previous[index]!) {
+      indexes.push(index);
+    }
+    return indexes.reverse();
+  }
 }
 
 function isImportable(entry: HandoffEntry): boolean {
@@ -401,7 +528,6 @@ interface RenderedEntry {
   entry: HandoffEntry;
   role: "user" | "assistant";
   text: string;
-  tokens: number;
   bytes: number;
   isUser: boolean;
   isAssistant: boolean;
