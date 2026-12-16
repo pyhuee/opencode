@@ -19,8 +19,10 @@ export function isToChild(value: unknown): value is ToChild {
   if (!isRecord(value) || typeof value.type !== "string") return false;
   if (value.type === "cancel") return true;
   if (value.type === "start") {
-    return isRecord(value.job) && ["models", "run", "compact"].includes(String(value.job.kind));
+    return isRecord(value.job) && ["tools", "models", "run", "compact"].includes(String(value.job.kind));
   }
+  if (value.type === "decision") return typeof value.callId === "string" && typeof value.approved === "boolean";
+  if (value.type === "answer") return typeof value.callId === "string" && (value.answer === undefined || typeof value.answer === "string");
   if (value.type === "result") {
     return typeof value.callId === "string" && isRecord(value.result) && Array.isArray(value.result.content);
   }
@@ -93,6 +95,14 @@ function startWorker(): void {
     if (raw.type === "cancel") {
       controller?.abort();
       activeToolBridge?.close("The OpenCode request was cancelled.");
+      return;
+    }
+    if (raw.type === "decision") {
+      activeToolBridge?.decide(raw.callId, raw.approved);
+      return;
+    }
+    if (raw.type === "answer") {
+      activeToolBridge?.answer(raw.callId, raw.answer);
       return;
     }
     if (raw.type === "result") {

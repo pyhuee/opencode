@@ -5,6 +5,11 @@ import type { FromChild } from "./protocol.js";
 export interface ToolBridge {
   readonly definitions: Tool.Info[];
   readonly names: ReadonlySet<string>;
+  requestApproval(callId: string, name: string, input: unknown): Promise<boolean>;
+  decide(callId: string, approved: boolean): void;
+  ask(message: Extract<FromChild, { type: "question" }>): Promise<string | undefined>;
+  answer(callId: string, answer?: string): void;
+  report(message: Extract<FromChild, { type: "event" }>): void;
   accept(callId: string, result: InferenceToolResult): boolean;
   close(reason?: string): void;
 }
@@ -33,6 +38,8 @@ export function createToolBridge(
   send: (message: FromChild) => void,
 ): ToolBridge {
   const pending = new Map<string, Pending>();
+  const approvals = new Map<string, (approved: boolean) => void>();
+  const questions = new Map<string, (answer?: string) => void>();
   const usedNames = new Set<string>();
   const definitions: Tool.Info[] = specs.map((spec, index) => {
     const visibleName = spec.name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "tool";
@@ -92,6 +99,35 @@ export function createToolBridge(
   return {
     definitions,
     names: usedNames,
+    report: send,
+    async requestApproval(callId, name, input) {
+      if (approvals.has(callId)) return false;
+      const decision = Promise.withResolvers<boolean>();
+      approvals.set(callId, decision.resolve);
+      try {
+        send({ type: "approval", callId, name, input });
+        return await decision.promise;
+      } finally {
+        approvals.delete(callId);
+      }
+    },
+    decide(callId, approved) {
+      approvals.get(callId)?.(approved);
+    },
+    async ask(message) {
+      if (questions.has(message.callId)) return;
+      const response = Promise.withResolvers<string | undefined>();
+      questions.set(message.callId, response.resolve);
+      try {
+        send(message);
+        return await response.promise;
+      } finally {
+        questions.delete(message.callId);
+      }
+    },
+    answer(callId, answer) {
+      questions.get(callId)?.(answer);
+    },
     accept(callId, result) {
       const item = pending.get(callId);
       if (!item) return false;
@@ -101,6 +137,10 @@ export function createToolBridge(
       return true;
     },
     close(reason = "Worker disconnected.") {
+      for (const answer of questions.values()) answer();
+      questions.clear();
+      for (const decide of approvals.values()) decide(false);
+      approvals.clear();
       for (const [callId, item] of pending) {
         pending.delete(callId);
         item.signal.removeEventListener("abort", item.abort);
@@ -110,14 +150,14 @@ export function createToolBridge(
   };
 }
 
-/** Final permission rules use exact generated names; all native and Code Mode actions stay denied. */
-export function toolPermissions(toolNames: ReadonlySet<string>): Array<{
+/** Permission actions come from the SDK registry. Disabled tool IDs are removed independently. */
+export function toolPermissions(actions: ReadonlySet<string>): Array<{
   action: string;
   resource: string;
   effect: "allow" | "deny";
 }> {
   return [
     { action: "*", resource: "*", effect: "deny" },
-    ...Array.from(toolNames, (action) => ({ action, resource: "*", effect: "allow" as const })),
+    ...Array.from(actions, (action) => ({ action, resource: "*", effect: "allow" as const })),
   ];
 }

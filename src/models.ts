@@ -66,7 +66,7 @@ function workerPluginStatus(data: unknown[]): "active" | "failed" | "pending" | 
   return "pending";
 }
 
-async function waitForWorkerPlugin(oc: OpenCode.Interface, directory: string): Promise<void> {
+export async function waitForWorkerPlugin(oc: OpenCode.Interface, directory: string): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   while (true) {
     const remaining = deadline - Date.now();

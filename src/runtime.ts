@@ -21,7 +21,7 @@ import type {
 import { resolveAuth } from "./auth.js";
 import { OpenCodeError, toInferenceError } from "./errors.js";
 import { runIsolated, terminateAllChildren } from "./process.js";
-import type { Job, Reply } from "./protocol.js";
+import type { Job, NativeTool, Reply } from "./protocol.js";
 import { withSession, type PreparedSession } from "./session.js";
 import { compileSchema, readToolSpecs, validateCompactRequest, validateRequest, validateRunResult, validateToolResult } from "./validation.js";
 import { systemPromptFor } from "./handoff.js";
@@ -30,6 +30,8 @@ export const PROVIDER = "windline-opencode";
 const EDITABLE_FIELDS = ["/model", "/effort", "/fast", "/maxOutputTokens"] as const;
 
 type RuntimeConfig = {
+  allowNativeTools?: boolean;
+  disabledTools?: string[];
   handoffTokenCap?: number;
   sessionCacheTtlDays?: number;
 };
@@ -78,6 +80,8 @@ function permissionError(permission: string): OpenCodeError {
 function configFrom(context: PluginContext): RuntimeConfig {
   const config = context.config as RuntimeConfig;
   return {
+    allowNativeTools: config.allowNativeTools,
+    disabledTools: config.disabledTools,
     ...(config.handoffTokenCap === undefined ? {} : { handoffTokenCap: config.handoffTokenCap }),
     ...(config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: config.sessionCacheTtlDays }),
   };
@@ -146,12 +150,14 @@ export class OpenCodeRuntime {
   private context?: PluginContext;
   private config: RuntimeConfig = {};
   private closed = false;
+  private nativeRegistry?: Promise<NativeTool[]>;
   private readonly activeControllers = new Set<AbortController>();
   private readonly parentAbortHandlers = new Map<AbortController, () => void>();
 
   async open(context: PluginContext): Promise<void> {
     this.context = context;
     this.config = configFrom(context);
+    this.nativeRegistry = undefined;
     this.closed = false;
   }
 
@@ -189,10 +195,36 @@ export class OpenCodeRuntime {
     }
   }
 
+  private async discoverNativeTools(): Promise<NativeTool[]> {
+    const controller = this.makeController();
+    try {
+      const reply = await runIsolated({ kind: "tools" }, {
+        dataDir: this.context!.dataDir,
+        signal: controller.signal,
+        onMessage: () => undefined,
+      });
+      if (reply.kind !== "tools") throw new OpenCodeError("provider_error", "Invalid OpenCode tool registry.");
+      return reply.tools;
+    } finally {
+      this.releaseController(controller);
+    }
+  }
+
+  private async enabledNativeTools(): Promise<NativeTool[]> {
+    if (this.config.allowNativeTools !== true) return [];
+    this.nativeRegistry ??= this.discoverNativeTools().catch((error) => {
+      this.nativeRegistry = undefined;
+      throw error;
+    });
+    const tools = await this.nativeRegistry;
+    return tools.filter(({ name }) => !this.config.disabledTools?.includes(name));
+  }
+
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     try {
       this.requireReady();
       this.requirePermission(call, inferencePermissions.modelsRead);
+      const enabled = await this.enabledNativeTools();
       return {
         provider: PROVIDER,
         label: "OpenCode",
@@ -201,8 +233,8 @@ export class OpenCodeRuntime {
         supportsStructuredOutput: true,
         supportsImages: true,
         canDisableNativeTools: true,
-        nativeToolsDisabled: true,
-        unmediatedNativeTools: [],
+        nativeToolsDisabled: enabled.length === 0,
+        unmediatedNativeTools: enabled.map(({ name }) => ({ name, canDisable: true, enabledByDefault: false })),
         triggersOwnCompaction: false,
         exposesCompactionBoundary: true,
         supportsNativeCompaction: true,
@@ -364,6 +396,8 @@ export class OpenCodeRuntime {
     const auth = await waitForAbort(resolveAuth(this.context!, req.model), signal);
     if (signal.aborted) return { reason: "cancelled", text: "" };
     const sessionConfig = withConfig(this.config);
+    const nativeTools = req.allowNativeTools && options.requestApproval ? await waitForAbort(this.enabledNativeTools(), signal) : [];
+    const enabled = nativeTools.map((tool) => tool.name);
     const sessionOptions: InferenceRunOptions = options.tools
       ? { ...options, signal, tools: { list: () => toolSpecs as InferenceToolSpec[], call: options.tools.call.bind(options.tools) } }
       : { ...options, signal };
@@ -381,6 +415,7 @@ export class OpenCodeRuntime {
         opts: sessionOptions,
         authKey: auth.fingerprint,
         config: sessionConfig,
+        nativeTools: enabled,
         getContextWindow: async () => {
           const reply = await waitForAbort(runIsolated({ kind: "models", auth }, {
             dataDir: this.context!.dataDir,
@@ -406,11 +441,13 @@ export class OpenCodeRuntime {
             ...(req.maxOutputTokens === undefined ? {} : { maxOutputTokens: req.maxOutputTokens }),
             ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
             tools: toolSpecs as InferenceToolSpec[],
+            nativeTools,
             prompt: session.prompt,
             ...(session.resume ? { resume: session.resume } : {}),
           };
           workerStarted = true;
           const called = new Set<string>();
+          const questions = new Set<string>();
           return runIsolated(job, {
             dataDir: this.context!.dataDir,
             dbPath: session.dbPath,
@@ -418,7 +455,10 @@ export class OpenCodeRuntime {
             signal,
             onMessage: async (message, send) => {
               if (message.type === "event") {
-                if (message.event.type === "finish" || message.event.type === "tool_call_start" || message.event.type === "tool_call_end") return;
+                if (message.event.type === "finish" || message.event.type === "tool_call_start") return;
+                if (message.event.type === "tool_call_end" &&
+                    (message.event.mediation !== "native" || !enabled.includes(message.event.name) || !called.has(message.event.callId))) return;
+                if (message.event.type === "tool_call_end") questions.delete(message.event.callId);
                 if (message.event.type === "text_delta") text += message.event.text;
                 if (message.event.type === "reasoning_delta") reasoning += message.event.text;
                 if (message.event.type === "usage") usage = message.event.usage;
@@ -433,8 +473,47 @@ export class OpenCodeRuntime {
               }
 
               const task = (async () => {
+                if (message.type === "question") {
+                  let answer: string | undefined;
+                  if (questions.has(message.callId) && options.requestUserInput && !signal.aborted) {
+                    try {
+                      answer = await waitForAbort(options.requestUserInput({
+                        toolCallId: message.callId, prompt: message.prompt, options: message.options,
+                      }, signal), signal);
+                    } catch { /* A cancelled question is dismissed in OpenCode. */ }
+                  }
+                  send({ type: "answer", callId: message.callId, answer });
+                  return;
+                }
                 if (called.has(message.callId)) throw new OpenCodeError("provider_error", "OpenCode reused a tool call id.");
                 called.add(message.callId);
+                if (message.type === "approval") {
+                  let approved = false;
+                  if (enabled.includes(message.name) && options.requestApproval && !signal.aborted) {
+                    safeCallback(options.onEvent, {
+                      type: "tool_call_start", callId: message.callId, name: message.name, input: message.input, mediation: "native",
+                    });
+                    try {
+                      approved = await waitForAbort(options.requestApproval({
+                        toolCallId: message.callId,
+                        prompt: `Allow OpenCode to use ${message.name}?\n${JSON.stringify(message.input)}`,
+                        metadata: { provider: PROVIDER, toolName: message.name },
+                      }, signal), signal);
+                    } catch {
+                      approved = false;
+                    }
+                  }
+                  // A rejected execute.before hook skips OpenCode's execute.after hook.
+                  if (approved !== true && enabled.includes(message.name) && !signal.aborted) {
+                    safeCallback(options.onEvent, {
+                      type: "tool_call_end", callId: message.callId, name: message.name, mediation: "native",
+                      result: validToolFailure("TOOL_PERMISSION_DENIED", "Windline denied this native tool call."),
+                    });
+                  }
+                  if (approved === true && message.name === "question") questions.add(message.callId);
+                  send({ type: "decision", callId: message.callId, approved: approved === true && !signal.aborted });
+                  return;
+                }
                 const spec = toolSpecs.find((item) => item.name === message.name);
                 const validator = compiledTools.get(message.name);
                 safeCallback(options.onEvent, {
@@ -540,6 +619,7 @@ export class OpenCodeRuntime {
         opts: { signal: controller.signal },
         authKey: auth.fingerprint,
         config: withConfig(this.config),
+        nativeTools: (await waitForAbort(this.enabledNativeTools(), controller.signal)).map((tool) => tool.name),
       }, async (session) => {
         if (!session.resume) return { status: "unavailable" } as const;
         try {
@@ -549,6 +629,7 @@ export class OpenCodeRuntime {
             workspaceDir: req.workspaceDir,
             signal: controller!.signal,
             onMessage: (message, send) => {
+              if (message.type === "approval") send({ type: "decision", callId: message.callId, approved: false });
               if (message.type === "call") {
                 send({ type: "result", callId: message.callId, result: validToolFailure("TOOL_NOT_FOUND", "Tools are disabled during compaction.") });
               }

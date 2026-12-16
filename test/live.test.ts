@@ -79,7 +79,7 @@ liveTest("executes only the Windline tool with the pinned OpenCode free model", 
     const session = await createSession(home);
     const sent = await runCoreCli(home.env, [
       "plugin", "agent", "session", "send", session.id, input, "--json",
-    ], undefined, sdkStartTimeoutMs);
+    ], "yes\n", sdkStartTimeoutMs);
     expectCliSuccess(sent, "Live Windline tool session send");
     const turn = parseJson<{ outcome: string; text: string }>(sent.stdout, "Live Windline tool session send");
     expect(turn).toMatchObject({ outcome: "completed", text: toolOutput });

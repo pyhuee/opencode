@@ -4,10 +4,10 @@ import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
 import type { InferenceError, InferenceRunResult, InferenceStreamEvent, ReasoningEffort, TokenUsage } from "@windline/sdk";
 import { lstat, mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { discover, providerConfig, selectModel } from "./models.js";
+import { discover, providerConfig, selectModel, waitForWorkerPlugin } from "./models.js";
 import { historyPromptBlocks, importedHistoryMessages } from "./history.js";
 import { nativeError, retryAfterMsFromHeader } from "./native-errors.js";
-import type { Auth, Job, Prompt, Reply } from "./protocol.js";
+import type { Auth, Job, NativeTool, Prompt, Reply } from "./protocol.js";
 import { STREAM_EVENT_TYPES, StreamCollector, usageFromSession } from "./stream.js";
 import type { ToolBridge } from "./tools.js";
 import { toolPermissions } from "./tools.js";
@@ -31,7 +31,7 @@ export interface NativeOptions {
 type ExpectedModel = { providerID: string; id: string; variant?: string };
 
 function expectedModel(job: Job): ExpectedModel | undefined {
-  if (job.kind === "models") return undefined;
+  if (job.kind === "models" || job.kind === "tools") return undefined;
   const separator = job.model.indexOf("/");
   const variantSeparator = job.model.indexOf("#", separator + 1);
   const providerID = separator < 0 ? "" : job.model.slice(0, separator);
@@ -70,23 +70,43 @@ function configOverlay(auth: Auth, names: ReadonlySet<string>): string {
   });
 }
 
+function permissionActions(job: Job, bridge?: ToolBridge): Set<string> {
+  const names = new Set(bridge?.names);
+  if (job.kind === "run" && bridge) {
+    for (const tool of job.nativeTools ?? []) names.add(tool.permission);
+  }
+  return names;
+}
+
 function toolsetPlugin(
   job: Job,
   bridge: ToolBridge | undefined,
   injectHistory: boolean,
   onHttpResponse: (response: Response) => void,
+  onRegistry: (tools: NativeTool[]) => void,
 ): OpenCodePlugin.Plugin {
-  const allowed = bridge?.names ?? new Set<string>();
+  const native = new Set(job.kind === "run" && bridge ? job.nativeTools?.map((tool) => tool.name) : []);
+  const allowed = new Set([...native, ...(bridge?.names ?? [])]);
   const expected = expectedModel(job);
   const requestKind = expectedRequestKind(job);
   return {
     id: "windline-opencode-worker",
     async setup(context) {
+      if (job.kind === "tools") {
+        await context.tool.reload();
+        onRegistry((await context.tool.list()).map((tool) => ({
+          name: tool.id,
+          permission: tool.options?.permission ?? tool.id,
+        })).sort((a, b) => a.name.localeCompare(b.name)));
+        return;
+      }
       await context.tool.transform((editor) => {
-        for (const tool of editor.list()) editor.remove(tool.id);
+        for (const tool of editor.list()) {
+          if (!native.has(tool.id)) editor.remove(tool.id);
+        }
         for (const definition of bridge?.definitions ?? []) editor.add(definition);
       });
-      // The registry snapshot is rebuilt after the transform so no built-in or codemode tool leaks into this run.
+      // Verify the effective registry after every transform, before sending the model any tools.
       await context.tool.reload();
       const registered = (await context.tool.list()).map((tool) => tool.id).sort();
       const expectedTools = Array.from(allowed).sort();
@@ -94,8 +114,20 @@ function toolsetPlugin(
         throw new Error("OpenCode's active tool registry does not match the Windline tool allowlist.");
       }
 
-      await context.tool.hook("execute.before", (event) => {
+      await context.tool.hook("execute.before", async (event) => {
         if (!allowed.has(event.tool)) throw new Error("OpenCode attempted to execute an unregistered tool.");
+        if (!native.has(event.tool)) return;
+        const approved = await bridge?.requestApproval(event.id, event.tool, event.input);
+        if (!approved) throw new Error("Windline denied this native tool call.");
+      });
+      await context.tool.hook("execute.after", (event) => {
+        if (!native.has(event.tool)) return;
+        const content = event.status === "error" ? event.error.message : event.result.content ?? event.result.output ?? "";
+        const text = typeof content === "string" ? content : JSON.stringify(content);
+        bridge?.report({ type: "event", event: {
+          type: "tool_call_end", callId: event.id, name: event.tool, mediation: "native",
+          result: { content: [{ type: "text", text }], isError: event.status === "error" },
+        } });
       });
 
       await context.session.hook("title", (request) => {
@@ -232,20 +264,21 @@ export async function createOpenCode(
   job: Job,
   bridge?: ToolBridge,
   onHttpResponse: (response: Response) => void = () => undefined,
+  onRegistry: (tools: NativeTool[]) => void = () => undefined,
 ): Promise<OpenCodeNamespace.Interface> {
-  const names = bridge?.names ?? new Set<string>();
+  const names = permissionActions(job, bridge);
   const directory = await ensureSessionDirectory();
   return OpenCode.create({
     database: { path: databasePath() },
     models: { fetch: false },
     config: {
-      content: configOverlay(job.auth, names),
+      content: configOverlay(job.kind === "tools" ? { providers: {}, fingerprint: "" } : job.auth, names),
       project: false,
       claude: false,
       directory,
     },
     instructions: { claude: false },
-    plugins: [toolsetPlugin(job, bridge, job.kind === "run" && Boolean(job.resume), onHttpResponse)],
+    plugins: [toolsetPlugin(job, bridge, job.kind === "run" && Boolean(job.resume), onHttpResponse, onRegistry)],
   });
 }
 
@@ -361,6 +394,7 @@ async function waitForStream(
   sessionID: string,
   collector: StreamCollector,
   signal: AbortSignal,
+  bridge?: ToolBridge,
 ): Promise<{ stop(): void; terminal: Promise<void> }> {
   const controller = new AbortController();
   let connectedResolve!: () => void;
@@ -385,6 +419,29 @@ async function waitForStream(
           continue;
         }
         const record = event as OpenCodeEvent;
+        if (record.type === "form.created") {
+          const form = record.data.form;
+          if (form.sessionID !== sessionID || form.metadata?.kind !== "question") continue;
+          const callId = form.metadata.tool?.id;
+          const answer: Record<string, string | string[]> = Object.create(null);
+          const target = { sessionID, formID: form.id };
+          for (const field of form.fields) {
+            if (!bridge || typeof callId !== "string" || (field.type !== "string" && field.type !== "multiselect")) break;
+            const selected = await bridge.ask({
+              type: "question", callId, prompt: field.description || field.title || form.title,
+              options: field.options?.map(({ label, description }) => ({ label, description })),
+            });
+            if (!selected) break;
+            const value = field.options?.find((option) => option.label === selected)?.value ?? selected;
+            answer[field.key] = field.type === "multiselect" ? [value] : value;
+          }
+          if (Object.keys(answer).length === form.fields.length) {
+            await oc.sessions.form.reply({ ...target, answer });
+          } else {
+            await oc.sessions.form.cancel({ ...target, message: "The user did not answer." });
+          }
+          continue;
+        }
         const data: unknown = "data" in record ? record.data : undefined;
         if (!isRecord(data) || data.sessionID !== sessionID) continue;
         collector.handle(record);
@@ -467,7 +524,7 @@ async function runSession(
   retryAfterMs: () => number | undefined,
 ): Promise<Reply> {
   const bridge = options.toolBridge;
-  const permissions = bridge?.names ?? new Set<string>();
+  const permissions = permissionActions(job, bridge);
   let info: NativeSessionInfo | undefined;
   if (job.resume) info = await getResumableSession(oc, job.resume, model);
   if (job.resume && !info) return { kind: "missing" };
@@ -475,7 +532,7 @@ async function runSession(
 
   const sessionID = info.id;
   const collector = createCollector(sessionID, mapUsage(info.tokens), (event) => options.emit(event));
-  const stream = await waitForStream(oc, sessionID, collector, options.signal);
+  const stream = await waitForStream(oc, sessionID, collector, options.signal, bridge);
   const onAbort = () => { void interruptSession(oc, sessionID); };
   options.signal.addEventListener("abort", onAbort, { once: true });
   if (options.signal.aborted) {
@@ -701,15 +758,21 @@ export async function runNativeJob(
   openCodeFactory: typeof createOpenCode = createOpenCode,
 ): Promise<Reply> {
   let observedRetryAfterMs: number | undefined;
+  let registry: NativeTool[] | undefined;
   const oc = await openCodeFactory(job, options.toolBridge, (response) => {
     if (response.status === 429) {
       const retryAfterMs = retryAfterMsFromHeader(response.headers.get("retry-after"));
       if (retryAfterMs !== undefined) observedRetryAfterMs = retryAfterMs;
     }
-  });
+  }, (tools) => { registry = tools; });
   try {
     options.onRuntime?.(oc);
     if (options.signal.aborted) throw { name: "AbortError", message: "Cancelled" };
+    if (job.kind === "tools") {
+      await waitForWorkerPlugin(oc, sessionDirectory());
+      if (!registry) throw new Error("OpenCode did not report its built-in tools.");
+      return { kind: "tools", tools: registry };
+    }
     if (job.kind === "models") {
       return { kind: "models", models: await discover(oc, sessionDirectory()) };
     }

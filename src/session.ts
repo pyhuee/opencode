@@ -57,6 +57,7 @@ export async function withSession<T>(
     opts: InferenceRunOptions;
     authKey: string;
     config: SessionConfig;
+    nativeTools?: readonly string[];
     getContextWindow?: () => Promise<number | undefined>;
   },
   fn: (session: PreparedSession) => Promise<T>,
@@ -77,7 +78,7 @@ export async function withSession<T>(
     userKey,
     auth: hash(authKey),
   }));
-  const compatibility = makeCompatibility(req, key);
+  const compatibility = makeCompatibility(req, key, args.nativeTools);
   let contextWindowPromise: Promise<number | undefined> | undefined;
   const lookupContextWindow = (): Promise<number | undefined> => contextWindowPromise ??= (async () => {
     try {
@@ -97,9 +98,11 @@ export async function withSession<T>(
       previous = await cache.get(key);
       const supportedInstructions = compactRequest?.instructions === undefined;
       const completeHead = previous && handoff ? compactionHead(previous, handoff, PROVIDER_ID) : undefined;
-      const valid = !!previous && supportedInstructions && previous.compatibility === compatibility &&
+      // Compaction has no tools. The prior turn may have opted out of all configured built-ins.
+      const priorCompatibility = previous?.compatibility === compatibility ? compatibility : makeCompatibility(req, key);
+      const valid = !!previous && supportedInstructions && previous.compatibility === priorCompatibility &&
         previous.model === req.model && previous.systemPromptHash === systemPromptHash(req) &&
-        previous.toolsHash === toolsHash(req.handoff) && canResume(previous, req.handoff, compatibility, PROVIDER_ID) && !!completeHead;
+        previous.toolsHash === toolsHash(req.handoff) && canResume(previous, req.handoff, priorCompatibility, PROVIDER_ID) && !!completeHead;
       if (valid && previous) {
         active = {
           dbPath: previous.dbPath,
@@ -340,7 +343,7 @@ function makeRecord(dbPath: string, req: Request, compatibility: string): Sessio
   };
 }
 
-function makeCompatibility(req: Request, key: string): string {
+function makeCompatibility(req: Request, key: string, nativeTools?: readonly string[]): string {
   const handoff = req.handoff;
   return hash(JSON.stringify({
     key,
@@ -349,6 +352,7 @@ function makeCompatibility(req: Request, key: string): string {
     workspaceDir: req.workspaceDir ?? "",
     systemPromptHash: systemPromptHash(req),
     toolsHash: toolsHash(handoff),
+    ...(nativeTools?.length ? { nativeTools } : {}),
   }));
 }
 

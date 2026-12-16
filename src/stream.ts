@@ -3,6 +3,7 @@ import type { InferenceError, InferenceFinishReason, TokenUsage } from "@windlin
 import { nativeError } from "./native-errors.js";
 
 export const STREAM_EVENT_TYPES = [
+  "form.created",
   "session.text.delta",
   "session.reasoning.delta",
   "session.usage.updated",

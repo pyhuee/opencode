@@ -403,7 +403,8 @@ describe("OpenCode session continuity", () => {
         handoff,
       };
       let report: CompactionReport | undefined;
-      await withSession(sessionArgs(dataDir, request), async (session) => {
+      // The provider now offers read, but the original turn opted out of native tools.
+      await withSession({ ...sessionArgs(dataDir, request), nativeTools: ["read"] }, async (session) => {
         expect(session.resume).toBe("native-1");
         report = await session.compacted(null, { inputTokens: 1, outputTokens: 1, contextTokens: 7_000 });
       });

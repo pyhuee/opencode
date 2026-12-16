@@ -212,13 +212,14 @@ async function installProbe(home: string, denyRunStart: boolean): Promise<void> 
     name: "integration-probe",
     entry: "probe.ts",
     want: ["inference@1", "agent@1"],
-    hooks: ["inference@1:RunStart", "inference@1:Compaction", "core:PluginUnloaded"],
+    hooks: ["agent@1:AgentInteraction", "inference@1:RunStart", "inference@1:Compaction", "core:PluginUnloaded"],
   }));
   await writeFile(join(directory, "probe.ts"), `
     import { bindProbeContext, recordProbeEvent } from ${JSON.stringify(state)};
     export default {
       init(context) { bindProbeContext(context); },
       hooks: {
+        "agent@1:AgentInteraction": { end(end) { recordProbeEvent("AgentInteraction", end); } },
         "inference@1:RunStart": {
           check() { ${denyRunStart ? 'return { cancel: true, reason: "Integration test denial." };' : ""} },
           end(end) { recordProbeEvent("RunStart", end); },

@@ -13,7 +13,7 @@ export interface IsolatedRunOptions {
   dbPath?: string;
   workspaceDir?: string;
   signal: AbortSignal;
-  onMessage(message: Extract<FromChild, { type: "event" | "call" }>, send: (message: ToChild) => void): void | Promise<void>;
+  onMessage(message: Extract<FromChild, { type: "event" | "call" | "approval" | "question" }>, send: (message: ToChild) => void): void | Promise<void>;
 }
 
 const active = new Set<Child>();

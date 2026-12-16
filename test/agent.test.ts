@@ -11,12 +11,14 @@ import {
   providerName,
   type WindlineHome,
 } from "./support/harness.js";
-import { callProbeScope } from "./support/probe-state.js";
+import type { AgentInteractionEvent } from "@windline/sdk";
+import { callProbeScope, clearProbeEvents, probeEvents } from "./support/probe-state.js";
 
 const homes: WindlineHome[] = [];
 const apis: Array<Awaited<ReturnType<typeof createLocalOpenAIApi>>> = [];
 
 afterEach(async () => {
+  clearProbeEvents();
   for (const api of apis.splice(0)) await api.close();
   for (const home of homes.splice(0)) await home.dispose();
 });
@@ -86,6 +88,12 @@ it("runs an Agent turn through Core tools@1 and pairs one Windline tool call wit
       parts: [{ type: "text", text: userPrompt }],
       delegation,
     }) as { runId: string };
+    const approval = await waitForApproval(submitted.runId);
+    expect(approval.kind).toBe("approval");
+    expect(approval.prompt).toContain("windline-test-tools/lookup_nonce");
+    expect(await callProbeScope("agent@1", "windline-agent", "respondToInteraction", approval.interactionId, {
+      sessionId: session.id, runId: submitted.runId, operationRef: approval.operationRef, delegation, approved: true,
+    })).toEqual({ accepted: true });
     const run = await waitForRun(submitted.runId, delegation);
     expect(run).toMatchObject({ status: "completed", outcome: "completed" });
     expect(api.requests).toHaveLength(2);
@@ -142,4 +150,17 @@ async function waitForRun(runId: string, delegation: string): Promise<Record<str
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function waitForApproval(runId: string): Promise<AgentInteractionEvent> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    for (const { event, end } of probeEvents()) {
+      if (event !== "AgentInteraction") continue;
+      const approval = (end as { envelope: { data: AgentInteractionEvent } }).envelope.data;
+      if (approval.runId === runId) return approval;
+    }
+    await Bun.sleep(25);
+  }
+  throw new Error("Agent did not request approval for the tool call.");
 }

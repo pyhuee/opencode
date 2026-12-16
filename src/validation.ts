@@ -411,7 +411,10 @@ export function validateToolResult(value: unknown): asserts value is import("@wi
 export function isFromChild(value: unknown): value is FromChild {
   if (!isObject(value) || typeof value.type !== "string") return false;
   if (value.type === "event") return isInferenceStreamEvent(value.event);
-  if (value.type === "call") return typeof value.callId === "string" && value.callId.length > 0 && typeof value.name === "string" && value.name.length > 0;
+  if (value.type === "question") return isString(value.callId) && isString(value.prompt) &&
+    (value.options === undefined || (Array.isArray(value.options) && value.options.every((item) =>
+      isObject(item) && isString(item.label) && (item.description === undefined || typeof item.description === "string"))));
+  if (value.type === "call" || value.type === "approval") return typeof value.callId === "string" && value.callId.length > 0 && typeof value.name === "string" && value.name.length > 0;
   if (value.type === "done") return isReply(value.reply);
   if (value.type === "error") return isInferenceError(value.error);
   return false;
@@ -426,6 +429,8 @@ function isInferenceError(value: unknown): value is InferenceError {
 function isReply(value: unknown): value is Reply {
   if (!isObject(value) || typeof value.kind !== "string") return false;
   if (value.kind === "missing") return true;
+  if (value.kind === "tools") return Array.isArray(value.tools) && value.tools.every((tool) =>
+    isObject(tool) && isString(tool.name) && isString(tool.permission));
   if (value.kind === "models") return Array.isArray(value.models) && value.models.every((model) => isObject(model) && typeof model.provider === "string" && typeof model.id === "string" && typeof model.label === "string" && typeof model.supportsTools === "boolean");
   if (value.kind === "run") return typeof value.nativeId === "string" && value.nativeId.length > 0 && isObject(value.result) && typeof value.result.reason === "string" && typeof value.result.text === "string" &&
     (value.contextWindow === undefined || (Number.isSafeInteger(value.contextWindow) && (value.contextWindow as number) > 0));

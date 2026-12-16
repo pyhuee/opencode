@@ -144,7 +144,36 @@ Reply with exactly READY again.
 EOF
 ```
 
-`session resume` reads one follow-up per line and exits on EOF. OpenCode's shell, filesystem, and Code agent tools are disabled. Windline tools are available only when registered for the Agent run and are mediated through Core's `tools@1` provider and its permissions.
+`session resume` reads one follow-up per line and exits on EOF. Agent asks before each registered Windline tool call. OpenCode built-ins are disabled by default.
+
+## Built-in tools
+
+To enable OpenCode built-ins, grant `inference.native_tools.use` to both the session user and the Agent service user. Enable both settings below in the Windline home configuration. This example excludes shell access and file changes.
+
+```toml
+[windline-agent]
+allowUnmediatedNativeTools = true
+
+[windline-opencode]
+allowNativeTools = true
+disabledTools = ["shell", "write", "edit", "patch", "opencode_worktree_create", "opencode_worktree_remove"]
+```
+
+Windline reads the built-in tool registry from the installed OpenCode SDK in an isolated worker. With native tools enabled, an omitted or empty `disabledTools` list makes **every registered built-in eligible**, including tools added by later SDK versions. The provider reports enabled names through `getCapabilities`. Use exact tool IDs to exclude individual built-ins. Unknown names have no effect. Model and provider support can further limit what is available.
+
+The installed SDK reported the following IDs during testing.
+
+| Category | Built-ins |
+| --- | --- |
+| Files and commands | `read`, `glob`, `grep`, `shell`, `edit`, `write`, `patch` |
+| Web and skills | `webfetch`, `websearch`, `skill` |
+| Questions, delegation and models | `question`, `subagent`, `opencode_models`, `classify` |
+| Media | `generate_image`, `generate_video` |
+| Sessions | `opencode_session_rename`, `opencode_session_move`, `opencode_session_interrupt` |
+| Worktrees | `opencode_worktree_create`, `opencode_worktree_list`, `opencode_worktree_remove` |
+| MCP | `opencode_list_mcp_events`, `opencode_list_mcp_resources`, `opencode_read_mcp_resource` |
+
+Windline removes disabled tools before the model request. Each remaining built-in waits for an `AgentInteraction` approval before execution. An approved `question` also asks for the user's answer through Agent. Direct inference callers supply `allowNativeTools: true` and `requestApproval` to expose built-ins, plus `requestUserInput` to answer questions. The adapter dismisses unanswered questions. OpenCode still operates in its private workspace and uses the configured provider. Model-specific tools may need compatible models, credentials or a Git workspace.
 
 ## Sessions, media, and compaction
 
@@ -152,7 +181,7 @@ The adapter resumes an OpenCode session only when its model, workspace, system p
 
 Current-turn image and file attachments are forwarded as MIME-typed data URIs. Each attachment is limited to 20 MiB. The model and provider must support the attachment's media type; `supportsImages` reflects image input advertised in the catalog. Only current-turn media bytes are sent.
 
-OpenCode project discovery, instruction files, automations, built-in tools, and automatic/background compaction are disabled. The provider supports structured output by asking for JSON matching the supplied schema, then parsing and validating the response with JSON Schema 2020. Invalid JSON or schema mismatches return a provider error; the schema does not guarantee upstream model compliance.
+OpenCode project discovery, instruction files, automations and automatic/background compaction are disabled. The provider supports structured output by asking for JSON matching the supplied schema, then parsing and validating the response with JSON Schema 2020. Invalid JSON or schema mismatches return a provider error; the schema does not guarantee upstream model compliance.
 
 Explicit native compaction uses a compatible cached session and a built-in instruction to summarize earlier conversation. It reports `owner: "harness"`, provider `windline-opencode`, and the last seen handoff entry as its boundary. If OpenCode returns no readable summary, the report has `summary: null`; the adapter does not make a second summarization request. Caller-supplied compaction instructions are unsupported and make compaction unavailable. A matching Windline compaction can continue in the same native session; an incompatible one rebuilds from the handoff under the history budget.
 
