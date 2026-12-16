@@ -1,7 +1,7 @@
 import { OpenCode } from "@opencode/sdk";
 import type { OpenCode as OpenCodeNamespace, OpenCodeEvent } from "@opencode/sdk";
 import type { Plugin as OpenCodePlugin } from "@opencode/plugin";
-import type { InferenceRunResult, InferenceStreamEvent, ReasoningEffort, TokenUsage } from "@windline/sdk";
+import type { InferenceError, InferenceRunResult, InferenceStreamEvent, ReasoningEffort, TokenUsage } from "@windline/sdk";
 import { lstat, mkdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { discover, providerConfig, selectModel } from "./models.js";
@@ -265,6 +265,26 @@ async function resolveNativeModel(oc: OpenCodeNamespace.Interface, job: Extract<
   const models = await discover(oc, sessionDirectory());
   const selected = selectModel(models, job.model, job.kind === "run" ? job.effort : undefined);
   return selected;
+}
+
+function requireRunCapabilities(
+  job: Extract<Job, { kind: "run" }>,
+  model: { supportsTools: boolean; supportsImages?: boolean },
+): void {
+  if (job.tools.length > 0 && !model.supportsTools) {
+    throw {
+      code: "invalid_request",
+      message: "The selected OpenCode model does not support caller tools.",
+      retryable: false,
+    } satisfies InferenceError;
+  }
+  if (job.prompt.files.some((file) => /^data:image\//i.test(file.uri)) && model.supportsImages !== true) {
+    throw {
+      code: "invalid_request",
+      message: "The selected OpenCode model does not support image input.",
+      retryable: false,
+    } satisfies InferenceError;
+  }
 }
 
 async function getResumableSession(
@@ -675,9 +695,13 @@ function attachRetryAfter(error: unknown, retryAfterMs: number): Error {
   return wrapped;
 }
 
-export async function runNativeJob(job: Job, options: NativeOptions): Promise<Reply> {
+export async function runNativeJob(
+  job: Job,
+  options: NativeOptions,
+  openCodeFactory: typeof createOpenCode = createOpenCode,
+): Promise<Reply> {
   let observedRetryAfterMs: number | undefined;
-  const oc = await createOpenCode(job, options.toolBridge, (response) => {
+  const oc = await openCodeFactory(job, options.toolBridge, (response) => {
     if (response.status === 429) {
       const retryAfterMs = retryAfterMsFromHeader(response.headers.get("retry-after"));
       if (retryAfterMs !== undefined) observedRetryAfterMs = retryAfterMs;
@@ -693,6 +717,7 @@ export async function runNativeJob(job: Job, options: NativeOptions): Promise<Re
     const selection = await resolveNativeModel(oc, job);
     const model = selection.ref;
     if (job.kind === "run") {
+      requireRunCapabilities(job, selection.info);
       return await runSession(oc, job, model, selection.effortUsed, selection.info.contextWindow, options, () => observedRetryAfterMs);
     }
     return await compactSession(oc, job, model, options.signal);

@@ -2,7 +2,10 @@ import { afterEach, expect, it } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { join } from "node:path";
+import type { OpenCode } from "@opencode/sdk";
 import type { InferenceStreamEvent, InferenceToolSpec } from "@windline/sdk";
+import { runNativeJob } from "../src/native.js";
+import { nativeError } from "../src/native-errors.js";
 import { runIsolated } from "../src/process.js";
 import type { Auth, Job } from "../src/protocol.js";
 import { createLocalOpenAIApi, requestText, requestToolNames, requestToolOutputs } from "./fixtures/openai-api.js";
@@ -13,6 +16,131 @@ const testRoots: string[] = [];
 afterEach(async () => {
   for (const api of apiFixtures.splice(0)) await api.close();
   for (const root of testRoots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+it("stops before model or session requests when the worker plugin setup failed", async () => {
+  const testRoot = await mkdtemp("/var/tmp/windline-opencode-worker-failure-test-");
+  testRoots.push(testRoot);
+  const databasePath = join(testRoot, "private", "opencode.db");
+  const directory = join(testRoot, "private", "workspace");
+  await mkdir(join(testRoot, "private"), { recursive: true, mode: 0o700 });
+  const originalDatabasePath = process.env.WINDLINE_OPENCODE_DB;
+  process.env.WINDLINE_OPENCODE_DB = databasePath;
+
+  const calls: string[] = [];
+  let pluginFailed = true;
+  const runtime = {
+    plugin: {
+      async list(input: unknown) {
+        calls.push("plugin.list");
+        expect(input).toEqual({ location: { directory } });
+        return {
+          location: { directory },
+          data: [{
+            id: "windline-opencode-worker",
+            source: { type: "sdk" },
+            state: pluginFailed
+              ? { status: "failed", error: "private setup failure" }
+              : { status: "active" },
+          }],
+        };
+      },
+    },
+    model: {
+      async list() {
+        calls.push("model.list");
+        return {
+          location: { directory },
+          data: [{
+            providerID: "openai",
+            id: "model-a",
+            name: "Model A",
+            type: "chat",
+            enabled: true,
+            limit: { context: 32_000, output: 4_000 },
+            capabilities: { tools: false, input: ["text"], output: ["text"] },
+            variants: [],
+          }],
+        };
+      },
+    },
+    sessions: new Proxy({}, {
+      get(_target, name) {
+        return async () => { calls.push(`sessions.${String(name)}`); };
+      },
+    }),
+    message: new Proxy({}, {
+      get(_target, name) {
+        return async () => { calls.push(`message.${String(name)}`); };
+      },
+    }),
+    experimental: { session: new Proxy({}, {
+      get(_target, name) {
+        return async () => { calls.push(`experimental.session.${String(name)}`); };
+      },
+    }) },
+    events: { subscribe: async function* () {} },
+    async close() { calls.push("close"); },
+  } as unknown as OpenCode.Interface;
+  const openCodeFactory = async () => runtime;
+
+  try {
+    const failure = await runNativeJob({
+      kind: "run",
+      auth: { providers: {}, fingerprint: "private-test" },
+      model: "openai/model-a",
+      tools: [],
+      prompt: { text: "This prompt must not be sent.", files: [] },
+    }, {
+      signal: new AbortController().signal,
+      emit() {},
+    }, openCodeFactory).catch((error: unknown) => error);
+
+    expect(failure).toEqual({
+      code: "provider_unavailable",
+      message: "The isolated OpenCode worker plugin is unavailable.",
+      retryable: true,
+    });
+    expect(JSON.stringify(failure)).not.toContain("private setup failure");
+    expect(nativeError(failure)).toMatchObject({ code: "provider_unavailable", retryable: true });
+    expect(calls).toEqual(["plugin.list", "close"]);
+
+    pluginFailed = false;
+    calls.splice(0);
+    const toolFailure = await runNativeJob({
+      kind: "run",
+      auth: { providers: {}, fingerprint: "private-test" },
+      model: "openai/model-a",
+      tools: [{
+        name: "caller_tool",
+        description: "A test tool.",
+        inputSchema: { type: "object", properties: {} },
+      }],
+      prompt: { text: "Do not create a session for unsupported tools.", files: [] },
+    }, {
+      signal: new AbortController().signal,
+      emit() {},
+    }, openCodeFactory).catch((error: unknown) => error);
+    expect(toolFailure).toMatchObject({ code: "invalid_request" });
+    expect(calls).toEqual(["plugin.list", "model.list", "close"]);
+
+    calls.splice(0);
+    const imageFailure = await runNativeJob({
+      kind: "run",
+      auth: { providers: {}, fingerprint: "private-test" },
+      model: "openai/model-a",
+      tools: [],
+      prompt: { text: "Do not create a session for unsupported image input.", files: [{ uri: "data:image/png;base64,AA==" }] },
+    }, {
+      signal: new AbortController().signal,
+      emit() {},
+    }, openCodeFactory).catch((error: unknown) => error);
+    expect(imageFailure).toMatchObject({ code: "invalid_request" });
+    expect(calls).toEqual(["plugin.list", "model.list", "close"]);
+  } finally {
+    if (originalDatabasePath === undefined) delete process.env.WINDLINE_OPENCODE_DB;
+    else process.env.WINDLINE_OPENCODE_DB = originalDatabasePath;
+  }
 });
 
 it("runs warm, imported, and compacted sessions through the installed SDK and loopback fixture", async () => {

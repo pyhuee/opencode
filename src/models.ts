@@ -4,6 +4,8 @@ import type { Auth } from "./protocol.js";
 import { isOpenCodeProviderId, validateOpenCodeApiKey, validateOpenCodeBaseURL } from "./auth.js";
 
 const PLUGIN_PROVIDER = "windline-opencode";
+const WORKER_PLUGIN_ID = "windline-opencode-worker";
+const WORKER_PLUGIN_UNAVAILABLE_MESSAGE = "The isolated OpenCode worker plugin is unavailable.";
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const satisfies readonly ReasoningEffort[];
 const READY_TIMEOUT_MS = 5_000;
 const READY_POLL_MS = 25;
@@ -43,17 +45,56 @@ function sdkError(error: unknown): InferenceError {
   return { code: "provider_error", message: "OpenCode model discovery failed.", retryable: status !== undefined && status >= 500 };
 }
 
-async function waitForPlugins(oc: OpenCode.Interface, directory: string): Promise<void> {
+function workerUnavailable(): never {
+  throw {
+    code: "provider_unavailable",
+    message: WORKER_PLUGIN_UNAVAILABLE_MESSAGE,
+    retryable: true,
+  } satisfies InferenceError;
+}
+
+function workerPluginStatus(data: unknown[]): "active" | "failed" | "pending" | "invalid" {
+  const matches = data.filter((item) => isRecord(item) && item.id === WORKER_PLUGIN_ID);
+  if (matches.length === 0) return "pending";
+  if (matches.length !== 1) return "invalid";
+
+  const plugin = matches[0];
+  if (!isRecord(plugin) || !isRecord(plugin.source) || plugin.source.type !== "sdk") return "invalid";
+  if (!isRecord(plugin.state)) return "pending";
+  if (plugin.state.status === "active") return "active";
+  if (plugin.state.status === "failed") return "failed";
+  return "pending";
+}
+
+async function waitForWorkerPlugin(oc: OpenCode.Interface, directory: string): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   while (true) {
-    try {
-      const result = await oc.plugin.list({ location: { directory } });
-      if (Array.isArray(result.data) && result.data.length > 0) return;
-    } catch {
-      // Match the upstream CLI: give cold plugin activation time, then read the catalog anyway.
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) workerUnavailable();
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      Promise.resolve().then(() => oc.plugin.list({ location: { directory } })).then(
+        (result) => ({ type: "result" as const, result }),
+        () => ({ type: "error" as const }),
+      ),
+      new Promise<{ type: "timeout" }>((resolve) => {
+        timer = setTimeout(() => resolve({ type: "timeout" }), remaining);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (outcome.type === "timeout") workerUnavailable();
+
+    if (outcome.type === "result") {
+      const data = isRecord(outcome.result) && Array.isArray(outcome.result.data) ? outcome.result.data : [];
+      const status = workerPluginStatus(data);
+      if (status === "active" && Date.now() < deadline) return;
+      if (status === "failed" || status === "invalid") workerUnavailable();
     }
-    if (Date.now() >= deadline) return;
-    await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+
+    const delay = Math.min(READY_POLL_MS, deadline - Date.now());
+    if (delay <= 0) workerUnavailable();
+    await new Promise((resolve) => setTimeout(resolve, delay));
   }
 }
 
@@ -121,9 +162,9 @@ function mapModel(model: OpenCodeModel): ModelInfo | undefined {
   };
 }
 
-/** Waits for OpenCode's plugin catalog to finish its cold activation, then returns chat models only. */
+/** Requires the SDK worker plugin to be active before returning the chat model catalog. */
 export async function discover(oc: OpenCode.Interface, directory: string): Promise<ModelInfo[]> {
-  await waitForPlugins(oc, directory);
+  await waitForWorkerPlugin(oc, directory);
   try {
     const result = await oc.model.list({ location: { directory } });
     return Array.isArray(result.data) ? result.data.flatMap((model) => {

@@ -92,15 +92,21 @@ function safeMessage(code: InferenceError["code"]): string {
 export function nativeError(error: unknown, observedRetryAfterMs?: number): InferenceError {
   const record = asRecord(error);
   const nested = asRecord(record?.inferenceError);
-  if (nested && isInferenceCode(nested.code)) {
+  const structured = nested && isInferenceCode(nested.code)
+    ? { error: nested, code: nested.code, nested: true }
+    : record && isInferenceCode(record.code)
+      ? { error: record, code: record.code, nested: false }
+      : undefined;
+  if (structured) {
+    const inference = structured.error;
     return {
-      code: nested.code,
-      message: safeMessage(nested.code),
-      retryable: nested.retryable === true,
-      ...(typeof nested.retryAfterMs === "number" && Number.isFinite(nested.retryAfterMs) && nested.retryAfterMs >= 0
-        ? { retryAfterMs: nested.retryAfterMs }
+      code: structured.code,
+      message: safeMessage(structured.code),
+      retryable: inference.retryable === true,
+      ...(typeof inference.retryAfterMs === "number" && Number.isFinite(inference.retryAfterMs) && inference.retryAfterMs >= 0
+        ? { retryAfterMs: inference.retryAfterMs }
         : observedRetryAfterMs === undefined ? {} : { retryAfterMs: observedRetryAfterMs }),
-      ...providerCode(error),
+      ...(structured.nested ? providerCode(error) : {}),
     };
   }
 
