@@ -1,0 +1,58 @@
+import type {
+  InferenceError,
+  InferenceRunResult,
+  InferenceStreamEvent,
+  InferenceToolSpec,
+  JsonSchema,
+  ModelInfo,
+  ReasoningEffort,
+  TokenUsage,
+  ToolResult,
+} from "@windline/sdk";
+
+export type { CompactionReport, ContextHandoff, HandoffEntry, HandoffEntryPart, TokenUsage } from "@windline/sdk";
+
+export type Auth = {
+  providers: Record<string, { apiKey: string; baseURL?: string }>;
+  fingerprint: string;
+};
+
+export type Prompt = {
+  text: string;
+  files: { uri: string; name?: string }[];
+  history?: { role: "user" | "assistant"; text: string }[];
+};
+
+export type Job =
+  | { kind: "models"; auth: Auth }
+  | {
+      kind: "run";
+      auth: Auth;
+      model: string;
+      effort?: ReasoningEffort;
+      fast?: boolean;
+      systemPrompt?: string;
+      maxOutputTokens?: number;
+      outputSchema?: JsonSchema;
+      tools: InferenceToolSpec[];
+      prompt: Prompt;
+      resume?: string;
+    }
+  | { kind: "compact"; auth: Auth; model: string; resume: string };
+
+export type Reply =
+  | { kind: "models"; models: ModelInfo[] }
+  | { kind: "run"; nativeId: string; result: InferenceRunResult; contextWindow?: number }
+  | { kind: "compact"; summary: string | null; usage?: TokenUsage }
+  | { kind: "missing" };
+
+export type ToChild =
+  | { type: "start"; job: Job }
+  | { type: "result"; callId: string; result: ToolResult }
+  | { type: "cancel" };
+
+export type FromChild =
+  | { type: "event"; event: InferenceStreamEvent }
+  | { type: "call"; callId: string; name: string; input: unknown }
+  | { type: "done"; reply: Reply }
+  | { type: "error"; error: InferenceError };

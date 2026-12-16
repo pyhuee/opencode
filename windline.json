@@ -1,0 +1,29 @@
+{
+  "name": "windline-opencode",
+  "shortname": "opencode",
+  "entry": "src/index.ts",
+  "provides": ["inference@1"],
+  "want": ["secret@1"],
+  "config": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
+      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+      "providers": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "apiKey": { "type": "string", "minLength": 1 },
+            "apiKeyEnv": { "type": "string", "minLength": 1 },
+            "apiKeySecret": { "type": "string", "minLength": 1 },
+            "baseURL": { "type": "string", "minLength": 1 }
+          },
+          "additionalProperties": false
+        }
+      }
+    },
+    "additionalProperties": false
+  }
+}
