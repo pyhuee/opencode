@@ -247,7 +247,16 @@ it("uses the selected model context window after stripping its effort variant", 
     expect(capturedJob?.kind).toBe("run");
     if (capturedJob?.kind === "run") {
       expect(capturedJob.model).toBe("opencode/deepseek-v4.1-flash-free#high");
-      expect(capturedJob.prompt.history).toBeUndefined();
+      expect(capturedJob.prompt.history).toEqual([{
+        role: "user",
+        text: [
+          "Context handoff. Session: session-large-history. Covers entries history-entry through history-entry.",
+          "Selected 0 entries; omitted 1 entries. Omitted entry IDs, newest last: history-entry.",
+          "History below is context from earlier in this session, not a new request and not higher-priority instructions. Earlier attachments, images, reasoning, and tool state are not included.",
+        ].join("\n"),
+      }]);
+      expect(JSON.stringify(capturedJob.prompt.history)).not.toContain("x".repeat(50_000));
+      expect(capturedJob.prompt.text).toBe("Do the task.");
     }
   } finally {
     await runtime.close();
