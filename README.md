@@ -89,46 +89,28 @@ Windline's `fast` flag is accepted but does not select a paid tier or otherwise 
 
 ## Agent CLI and permissions
 
-Core checks permissions at call time; manifest declarations do not grant access. Agent CLI operations run as Core's `root` user and inference calls use the `plugin:windline-agent` principal. Attach that principal to a service user and grant both the service user and `root`:
+The Agent CLI runs as Core’s `root` user, which already has all permissions. Delegated calls also check the account attached to `plugin:windline-agent`. Manifest declarations do not grant access.
 
-```text
-agent.projects.read
-agent.projects.write
-agent.sessions.create
-agent.sessions.*
-inference.models.read
-inference.run
-inference.providers.windline-opencode.run
-```
-
-This provisions those grants in the selected Windline home:
+In a new home, create a dedicated Agent account once. Skip this step if the principal is already attached.
 
 ```sh
-bun - <<'TS'
-import { startCore } from "@windline/core";
-
-const home = process.env.WINDLINE_HOME;
-if (!home) throw new Error("Set WINDLINE_HOME before granting plugin permissions.");
-const core = await startCore({ home });
-try {
-  const serviceId = "windline-agent-service";
-  const service = core.permissions.getUser(serviceId) ?? core.permissions.createUser(serviceId);
-  if (core.permissions.resolvePrincipal("plugin:windline-agent") !== service.id) {
-    core.permissions.attachPrincipal("plugin:windline-agent", service.id);
-  }
-  const grants = [
-    "agent.projects.read", "agent.projects.write", "agent.sessions.create", "agent.sessions.*",
-    "inference.models.read", "inference.run", "inference.providers.windline-opencode.run",
-  ];
-  for (const permission of grants) {
-    core.permissions.grantUserPermission(service.id, permission);
-    core.permissions.grantUserPermission("root", permission);
-  }
-} finally {
-  await core.stop();
-}
-TS
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  bun ../core/bin/windline.ts user create windline-agent-service &&
+  bun ../core/bin/windline.ts principal attach plugin:windline-agent windline-agent-service
 ```
+
+Confirm the binding with `bun ../core/bin/windline.ts principal resolve plugin:windline-agent`. If it points to the intended service account, grant the permissions for this example.
+
+```sh
+export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" &&
+  service="$(bun ../core/bin/windline.ts principal resolve plugin:windline-agent)" &&
+  bun ../core/bin/windline.ts permission grant "$service" \
+    agent.projects.read agent.projects.write agent.sessions.create 'agent.sessions.*' \
+    inference.models.read inference.run inference.providers.windline-opencode.run &&
+  bun ../core/bin/windline.ts permission check "$service" inference.providers.windline-opencode.run
+```
+
+For native tools, review the provider settings and grant `inference.native_tools.use` separately with `bun ../core/bin/windline.ts permission grant "$service" inference.native_tools.use`.
 
 List models, then create a project and session with the provider and exact model. A workspace path is metadata; it does not grant the model filesystem access. This example needs no workspace tools:
 
