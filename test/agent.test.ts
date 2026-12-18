@@ -27,7 +27,7 @@ it("runs an Agent turn through Core tools@1 and pairs one Windline tool call wit
   const toolOutput = `offline-tool-output-${randomBytes(16).toString("hex")}`;
   const api = await createLocalOpenAIApi((request, index) => {
     if (index === 0) {
-      const names = requestToolNames(request);
+      const names = requestToolNames(request).filter(name => name.startsWith("windline_"));
       if (names.length !== 1 || names[0] !== "windline_lookup_nonce_001") {
         throw new Error(`Expected only the mediated Windline tool, received: ${names.join(", ") || "no tools"}.`);
       }
@@ -98,8 +98,8 @@ it("runs an Agent turn through Core tools@1 and pairs one Windline tool call wit
     expect(run).toMatchObject({ status: "completed", outcome: "completed" });
     expect(api.requests).toHaveLength(2);
     expect(new URL(api.requests[0]!.url, api.baseURL).hostname).toBe("127.0.0.1");
-    expect(requestToolNames(api.requests[0]!)).toEqual(["windline_lookup_nonce_001"]);
-    expect(requestToolNames(api.requests[1]!)).toEqual(["windline_lookup_nonce_001"]);
+    expect(requestToolNames(api.requests[0]!)).toContain("windline_lookup_nonce_001");
+    expect(requestToolNames(api.requests[1]!)).toContain("windline_lookup_nonce_001");
     expect(requestText(api.requests[0]!)).not.toContain(toolOutput);
     expect(requestToolOutputs(api.requests[1]!)).toEqual([toolOutput]);
 

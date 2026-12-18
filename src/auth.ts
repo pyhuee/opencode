@@ -1,3 +1,4 @@
+import { providers } from "./profile.js";
 import { createHash } from "node:crypto";
 import { constants as FS_CONSTANTS } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
@@ -423,10 +424,13 @@ export async function resolveAuth(context: PluginContext, model?: string): Promi
     }
   }
 
+  const imported = await providers(context.dataDir);
+  const definitions = Object.fromEntries(Object.entries(imported).filter(([id]) => !selected || id === selected));
   fingerprintRows.sort(([a], [b]) => a.localeCompare(b));
   return {
     providers: output,
-    fingerprint: hash(JSON.stringify(fingerprintRows)),
+    ...(Object.keys(definitions).length ? { definitions } : {}),
+    fingerprint: hash(JSON.stringify([fingerprintRows, definitions])),
   };
 }
 

@@ -142,7 +142,7 @@ it("manually compacts and resumes the same pinned OpenCode session through Agent
 
     expect(api.requests).toHaveLength(3);
     expect(api.requests.every((request) => request.body.model === "deepseek-v4.1-flash-free")).toBe(true);
-    expect(api.requests.every((request) => requestToolNames(request).length === 0)).toBe(true);
+    expect(requestToolNames(api.requests[0]!).includes("read")).toBe(true);
     expect(api.requests.every((request) => {
       const destination = new URL(request.url, api.baseURL);
       return destination.hostname === "127.0.0.1" && destination.port === new URL(api.baseURL).port &&

@@ -1,9 +1,16 @@
-import { Tool } from "@opencode/sdk";
+
 import type { InferenceToolResult, InferenceToolSpec } from "@windline/sdk";
 import type { FromChild } from "./protocol.js";
 
+type Definition = {
+  name: string;
+  description: string;
+  input: InferenceToolSpec["inputSchema"];
+  execute(input: unknown, context: { id: string; signal: AbortSignal }): Promise<{content: ReturnType<typeof textFromResult>}>;
+};
+
 export interface ToolBridge {
-  readonly definitions: Tool.Info[];
+  readonly definitions: Definition[];
   readonly names: ReadonlySet<string>;
   requestApproval(callId: string, name: string, input: unknown): Promise<boolean>;
   decide(callId: string, approved: boolean): void;
@@ -41,7 +48,7 @@ export function createToolBridge(
   const approvals = new Map<string, (approved: boolean) => void>();
   const questions = new Map<string, (answer?: string) => void>();
   const usedNames = new Set<string>();
-  const definitions: Tool.Info[] = specs.map((spec, index) => {
+  const definitions: Definition[] = specs.map((spec, index) => {
     const visibleName = spec.name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48) || "tool";
     const name = `windline_${visibleName}_${String(index + 1).padStart(3, "0")}`;
     if (usedNames.has(name)) throw new TypeError("Windline tool names must be unique.");
@@ -50,10 +57,10 @@ export function createToolBridge(
       name,
       description: `[Windline tool: ${spec.name}] ${spec.description}`,
       input: spec.inputSchema,
-      options: { codemode: false, permission: name },
+
       execute: async (input, context) => {
         if (context.signal.aborted) {
-          return { content: "Tool call cancelled." };
+          throw new Error("Tool call cancelled.");
         }
         const callId = String(context.id);
         const result = await new Promise<InferenceToolResult>((resolve, reject) => {
@@ -81,13 +88,7 @@ export function createToolBridge(
             ? `${part.uri}${part.text ? `\n${part.text}` : ""}`
             : `[image result omitted: ${part.mimeType}]`).join("\n") ||
             (result.cancelled ? "Tool call cancelled." : "Windline tool call failed.");
-          throw new Tool.Error({
-            message,
-            metadata: {
-              ...(result.errorCode ? { windlineErrorCode: result.errorCode } : {}),
-              ...(result.cancelled ? { windlineCancelled: true } : {}),
-            },
-          });
+          throw new Error(message);
         }
         return {
           content: textFromResult(result),

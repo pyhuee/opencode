@@ -1,3 +1,4 @@
+import { importProvider } from "./profile.js";
 import { createInterface } from "node:readline";
 import type { ModelInfo, PluginContext, PluginRunInvocation } from "@windline/sdk";
 import {
@@ -9,6 +10,7 @@ import {
 } from "./auth.js";
 
 const USAGE = `Usage
+  windline plugin opencode import <provider-id> <opencode.json>
   windline plugin opencode login <provider-id>
   windline plugin opencode logout [provider-id] [--json]
   windline plugin opencode status [provider-id] [--json]
@@ -189,6 +191,17 @@ export async function runCli(
     return 0;
   }
 
+  if (command === "import") {
+    if (rest.length !== 2) return 2;
+    try {
+      await importProvider(context, rest[1]!, rest[0]!);
+      console.log("Imported OpenCode provider.");
+      return 0;
+    } catch {
+      console.error("Could not import provider. Check the JSON, adapter, endpoint and key.");
+      return 1;
+    }
+  }
   if (command === "login") {
     if (rest.length !== 1 || !isOpenCodeProviderId(rest[0]!)) {
       console.error(USAGE);

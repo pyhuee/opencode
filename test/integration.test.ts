@@ -157,7 +157,7 @@ it("gates discovered OpenCode tools and routes question forms to the caller", as
         { label: "Pear", description: "Green" }, { label: "Apple", description: "Red" },
       ],
     }] } };
-    if (index === 3) return { type: "tool", name: "opencode_session_rename", input: { title: "Fixture session" } };
+
     return { type: "text", text: "done" };
   });
   apis.push(api);
@@ -170,19 +170,19 @@ it("gates discovered OpenCode tools and routes question forms to the caller", as
   const core = await startCore({ home: home.home, log: () => {} });
   try {
     core.permissions.grantUserPermission("windline-opencode-integration-probe", "inference.native_tools.use");
-    const approvals: string[] = [];
+    const approvals: Array<{ toolName: string; nativeTool: string }> = [];
     const questions: string[] = [];
     const capabilities = await callProbeScope("inference@1", providerName, "getCapabilities") as {
       unmediatedNativeTools: Array<{ name: string }>;
     };
     expect(capabilities.unmediatedNativeTools.map((tool) => tool.name)).toEqual(expect.arrayContaining([
-      "question", "generate_image", "generate_video", "subagent", "opencode_session_rename", "opencode_worktree_create",
+      "question", "patch", "read", "shell",
     ]));
     const result = await callProbeScope("inference@1", providerName, "run", {
       ...oneShot("Write and read a file."), allowNativeTools: true,
     }, {
-      requestApproval: async ({ metadata }: { metadata: { toolName: string } }) => {
-        approvals.push(metadata.toolName);
+      requestApproval: async ({ metadata }: { metadata: { toolName: string; nativeTool: string } }) => {
+        approvals.push({ toolName: metadata.toolName, nativeTool: metadata.nativeTool });
         return true;
       },
       requestUserInput: async ({ prompt }: { prompt: string }) => {
@@ -193,8 +193,13 @@ it("gates discovered OpenCode tools and routes question forms to the caller", as
     expect(result).toMatchObject({ reason: "stop", text: "done" });
     expect(requestToolNames(api.requests[0]!)).toContain("patch");
     expect(requestToolNames(api.requests[0]!)).toContain("question");
-    expect(approvals).toEqual(["patch", "read", "question", "opencode_session_rename"]);
-    expect(requestToolOutputs(api.requests[4]!).join(" ")).toContain("Fixture session");
+    expect(approvals).toEqual([
+      { toolName: "patch", nativeTool: "patch" },
+      { toolName: "read", nativeTool: "read" },
+      { toolName: "question", nativeTool: "question" },
+
+    ]);
+
     expect(questions).toEqual(["Which fruit?"]);
     expect(requestToolOutputs(api.requests[3]!).join(" ")).toContain("Pear");
     expect(requestToolOutputs(api.requests[2]!).join(" ")).toContain("approved content");
@@ -205,8 +210,8 @@ it("gates discovered OpenCode tools and routes question forms to the caller", as
 
 it("filters built-ins and waits for the host decision before executing OpenCode tools", async () => {
   const api = await createLocalOpenAIApi((_request, index) => {
-    if (index === 0) return { type: "tool", name: "read", input: { path: "denied.txt" } };
-    if (index === 1) return { type: "tool", name: "read", input: { path: "accepted.txt" } };
+    if (index === 1) return { type: "tool", name: "read", input: { path: "denied.txt" } };
+    if (index === 0) return { type: "tool", name: "read", input: { path: "accepted.txt" } };
     return { type: "text", text: "done" };
   });
   apis.push(api);
@@ -233,7 +238,8 @@ ${offlineConfig(api.baseURL)}`,
         return prompt.includes("accepted.txt");
       },
     });
-    expect(result).toMatchObject({ reason: "stop", text: "done" });
+    // Rejecting a permission interrupts the ACP turn.
+    expect(result).toMatchObject({ reason: "cancelled" });
     const names = requestToolNames(api.requests[0]!);
     expect(names).toContain("read");
     expect(names).not.toContain("shell");
@@ -241,9 +247,9 @@ ${offlineConfig(api.baseURL)}`,
     expect(names).not.toContain("question");
     expect(names).not.toContain("subagent");
     expect(prompts).toHaveLength(2);
-    expect(prompts[0]).toContain("denied.txt");
-    expect(requestToolOutputs(api.requests[1]!).join(" ")).toContain("Windline denied");
-    expect(requestToolOutputs(api.requests[2]!).join(" ")).toContain("accepted.txt");
+    expect(prompts[1]).toContain("denied.txt");
+    expect(api.requests).toHaveLength(2);
+    expect(requestToolOutputs(api.requests[1]!).join(" ")).toContain("accepted.txt");
     const starts = events.filter((event) => event.type === "tool_call_start");
     const ends = events.filter((event) => event.type === "tool_call_end");
     expect(ends.map((event) => event.callId)).toEqual(starts.map((event) => event.callId));

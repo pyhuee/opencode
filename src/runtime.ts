@@ -1,4 +1,4 @@
-import { inferencePermissions } from "@windline/sdk";
+import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import type {
   CallInfo,
   CompactionReport,
@@ -150,6 +150,7 @@ function validToolFailure(code: ToolResult["errorCode"], message: string, cancel
 export class OpenCodeRuntime {
   private context?: PluginContext;
   private config: RuntimeConfig = {};
+  private disableOpenCodeTools = false;
   private handoffTokenCapOverride?: number;
   private acceptingRuns = true;
   private closed = false;
@@ -164,16 +165,17 @@ export class OpenCodeRuntime {
     this.closed = false;
   }
 
-  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean } {
+  settingsValues(): { handoffTokenCap: number; handoffTokenCapDefault: number; enabled: boolean; disableOpenCodeTools: boolean } {
     return {
       handoffTokenCap: this.handoffTokenCapOverride ?? this.config.handoffTokenCap ?? 16_000,
       handoffTokenCapDefault: this.config.handoffTokenCap ?? 16_000,
       enabled: this.acceptingRuns,
+      disableOpenCodeTools: this.disableOpenCodeTools,
     };
   }
 
   applySettings(patch: SettingsPatch): void {
-    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled")) {
+    if (Object.keys(patch).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "disableOpenCodeTools")) {
       throw new TypeError("Unsupported runtime setting.");
     }
     if (Object.hasOwn(patch, "handoffTokenCap") && patch.handoffTokenCap !== undefined &&
@@ -186,6 +188,10 @@ export class OpenCodeRuntime {
     if (Object.hasOwn(patch, "handoffTokenCap")) {
       this.handoffTokenCapOverride = patch.handoffTokenCap === undefined ? undefined : patch.handoffTokenCap as number;
     }
+    if (Object.hasOwn(patch, "disableOpenCodeTools")) {
+      if (patch.disableOpenCodeTools !== undefined && typeof patch.disableOpenCodeTools !== "boolean") throw new TypeError("Invalid tool setting.");
+      this.disableOpenCodeTools = patch.disableOpenCodeTools === true;
+    }
     if (Object.hasOwn(patch, "enabled")) {
       this.acceptingRuns = patch.enabled === undefined ? true : patch.enabled as boolean;
     }
@@ -196,6 +202,10 @@ export class OpenCodeRuntime {
     this.closed = true;
     for (const controller of this.activeControllers) controller.abort();
     await terminateAllChildren();
+  }
+
+  private warn(message: string): void {
+    try { this.context?.log(message); } catch { /* Diagnostics must not interrupt a run. */ }
   }
 
   scope(): InferenceScopeProvider {
@@ -241,7 +251,7 @@ export class OpenCodeRuntime {
   }
 
   private async enabledNativeTools(): Promise<NativeTool[]> {
-    if (this.config.allowNativeTools !== true) return [];
+    if (this.disableOpenCodeTools || this.config.allowNativeTools !== true) return [];
     this.nativeRegistry ??= this.discoverNativeTools().catch((error) => {
       this.nativeRegistry = undefined;
       throw error;
@@ -295,6 +305,7 @@ export class OpenCodeRuntime {
   }
 
   private async run(call: CallInfo, original: InferenceRunRequest, options: InferenceRunOptions): Promise<InferenceRunResult> {
+    const started = performance.now();
     let settled = false;
     let controller: AbortController | undefined;
     const partialText: string[] = [];
@@ -314,6 +325,14 @@ export class OpenCodeRuntime {
     const finish = (result: InferenceRunResult): InferenceRunResult => {
       if (settled) return result;
       settled = true;
+      if (result.reason === "error") {
+        const code = result.error?.code;
+        const category = typeof code === "string" && Object.hasOwn(INFERENCE_ERROR_CODES, code) ? code : "unknown";
+        // Only correlate Windline-generated UUIDs. Callers can supply arbitrary strings.
+        const id = original?.runId;
+        const run = typeof id === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? ` run=${id}` : "";
+        this.warn(`Inference failed${run} code=${category} retryable=${result.error?.retryable === true} elapsedMs=${Math.round(performance.now() - started)}`);
+      }
       safeCallback(options.onEvent, {
         type: "finish",
         reason: result.reason,
@@ -427,6 +446,7 @@ export class OpenCodeRuntime {
     const auth = await waitForAbort(resolveAuth(this.context!, req.model), signal);
     if (signal.aborted) return { reason: "cancelled", text: "" };
     const sessionConfig = withConfig({ ...this.config, handoffTokenCap: this.settingsValues().handoffTokenCap });
+    const disableOpenCodeTools = this.disableOpenCodeTools;
     const nativeTools = req.allowNativeTools && options.requestApproval ? await waitForAbort(this.enabledNativeTools(), signal) : [];
     const enabled = nativeTools.map((tool) => tool.name);
     const sessionOptions: InferenceRunOptions = options.tools
@@ -473,6 +493,7 @@ export class OpenCodeRuntime {
             ...(req.outputSchema ? { outputSchema: req.outputSchema } : {}),
             tools: toolSpecs as InferenceToolSpec[],
             nativeTools,
+            disableOpenCodeTools, disabledTools: this.config.disabledTools,
             prompt: session.prompt,
             ...(session.resume ? { resume: session.resume } : {}),
           };
@@ -520,22 +541,27 @@ export class OpenCodeRuntime {
                 called.add(message.callId);
                 if (message.type === "approval") {
                   let approved = false;
-                  if (enabled.includes(message.name) && options.requestApproval && !signal.aborted) {
+                  let approvalStarted = false;
+                  const validApproval = typeof message.callId === "string" && message.callId.trim().length > 0 &&
+                    typeof message.name === "string" && message.name.trim().length > 0 &&
+                    typeof message.input === "object" && message.input !== null && !Array.isArray(message.input);
+                  if (validApproval && enabled.includes(message.name) && options.requestApproval && !signal.aborted) {
                     safeCallback(options.onEvent, {
                       type: "tool_call_start", callId: message.callId, name: message.name, input: message.input, mediation: "native",
                     });
+                    approvalStarted = true;
                     try {
                       approved = await waitForAbort(options.requestApproval({
                         toolCallId: message.callId,
                         prompt: `Allow OpenCode to use ${message.name}?\n${JSON.stringify(message.input)}`,
-                        metadata: { provider: PROVIDER, toolName: message.name },
+                        metadata: { provider: PROVIDER, toolName: message.name, nativeTool: message.name },
                       }, signal), signal);
                     } catch {
                       approved = false;
                     }
                   }
-                  // A rejected execute.before hook skips OpenCode's execute.after hook.
-                  if (approved !== true && enabled.includes(message.name) && !signal.aborted) {
+                  // A rejected ACP permission can interrupt the turn before tool completion.
+                  if (approved !== true && approvalStarted && !signal.aborted) {
                     safeCallback(options.onEvent, {
                       type: "tool_call_end", callId: message.callId, name: message.name, mediation: "native",
                       result: validToolFailure("TOOL_PERMISSION_DENIED", "Windline denied this native tool call."),
@@ -568,6 +594,7 @@ export class OpenCodeRuntime {
                     const callPromise = Promise.resolve(options.tools.call(message.callId, message.name, message.input, signal));
                     toolResult = await waitForAbort(callPromise, signal);
                   } catch {
+                    if (!signal.aborted) this.warn("Tool bridge call failed.");
                     toolResult = signal.aborted
                       ? validToolFailure("TOOL_RUN_CANCELLED", "The tool call was cancelled.", true)
                       : validToolFailure("TOOL_EXECUTION_ERROR", "The tool call failed.");
@@ -595,6 +622,7 @@ export class OpenCodeRuntime {
         try {
           let reply = await runPrepared(activeSession);
           if (reply.kind === "missing") {
+            this.warn("Native session missing. Retrying with handoff history.");
             activeSession = await activeSession.fallback();
             reply = await runPrepared(activeSession);
             if (reply.kind === "missing") throw new OpenCodeError("provider_error", "OpenCode could not restore the session after a fresh start.");
@@ -619,7 +647,7 @@ export class OpenCodeRuntime {
             ...(combinedCompactions.length ? { compactions: combinedCompactions } : {}),
           };
         } catch (error) {
-          if (workerStarted) await activeSession.invalidate().catch(() => undefined);
+          if (workerStarted) await activeSession.invalidate().catch(() => this.warn("Session cache invalidation failed."));
           throw error;
         }
       }), signal);
@@ -654,7 +682,7 @@ export class OpenCodeRuntime {
       }, async (session) => {
         if (!session.resume) return { status: "unavailable" } as const;
         try {
-          const reply = await runIsolated({ kind: "compact", auth, model: req.model, resume: session.resume }, {
+          const reply = await runIsolated({ kind: "compact", auth, disableOpenCodeTools: this.disableOpenCodeTools, disabledTools: this.config.disabledTools, model: req.model, resume: session.resume }, {
             dataDir: this.context!.dataDir,
             dbPath: session.dbPath,
             workspaceDir: req.workspaceDir,
@@ -686,7 +714,7 @@ export class OpenCodeRuntime {
           await this.context!.emit("inference@1", "Compaction", event);
           return { status: "compacted", report } as const;
         } catch (error) {
-          await session.invalidate().catch(() => undefined);
+          await session.invalidate().catch(() => this.warn("Session cache invalidation failed."));
           throw error;
         }
       }), controller.signal);

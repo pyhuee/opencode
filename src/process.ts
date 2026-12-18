@@ -107,6 +107,11 @@ function emptyEnvironment(root: string, dbPath: string): Record<string, string> 
     XDG_STATE_HOME: join(root, "xdg-state"),
     XDG_RUNTIME_DIR: join(root, "xdg-runtime"),
     WINDLINE_OPENCODE_DB: dbPath,
+    OPENCODE_DB: dbPath,
+    OPENCODE_DISABLE_MODELS_FETCH: "1",
+    OPENCODE_DISABLE_AUTOUPDATE: "1",
+    WINDLINE_OPENCODE_BIN: Bun.which("opencode") ?? "",
+    PATH: "/usr/local/bin:/usr/bin:/bin",
   };
 }
 

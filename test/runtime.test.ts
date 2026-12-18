@@ -39,6 +39,8 @@ function fakeSpawn(handler: WorkerHandler): () => void {
           ));
         } else if (typed.type === "result") {
           parentHandler?.(message, (reply) => options.ipc?.(reply, child));
+        } else if (typed.type === "decision" || typed.type === "answer") {
+          parentHandler?.(message, (reply) => options.ipc?.(reply, child));
         } else if (typed.type === "cancel") {
           this.exitCode = 0;
           resolveExited(0);
@@ -57,10 +59,10 @@ function fakeSpawn(handler: WorkerHandler): () => void {
   return () => { mutable.spawn = original; };
 }
 
-function createContext(dataDir: string, allowed = true): PluginContext {
+function createContext(dataDir: string, allowed = true, allowNativeTools = false): PluginContext {
   return {
     name: PROVIDER,
-    config: { providers: {} },
+    config: { providers: {}, ...(allowNativeTools ? { allowNativeTools: true } : {}) },
     dataDir,
     permissions: { check: () => ({ allowed }) },
     tokens: { verifyDelegation: () => ({}) },
@@ -222,6 +224,80 @@ it("sends trusted system text once and does not echo unsupported reasoning effor
   }
 });
 
+it("routes native approval requests with the raw tool ID and fails closed on malformed input", async () => {
+  const decisions: unknown[] = [];
+  const approvalMetadata: Array<Record<string, unknown> | undefined> = [];
+  let callbackCount = 0;
+  const restore = fakeSpawn((job, emit, register) => {
+    if (job.kind === "models") {
+      emitCatalog(emit);
+      return;
+    }
+    if (job.kind === "tools") {
+      emit({ type: "done", reply: { kind: "tools", tools: [{ name: "read_file", permission: "read_file" }] } } satisfies { type: string; reply: Reply });
+      return;
+    }
+    if (job.kind !== "run") throw new Error("Expected an inference job.");
+    register((message, send) => {
+      decisions.push(message);
+      if (decisions.length === 1) {
+        emit({ type: "approval", callId: "native-call-malformed", name: "read_file", input: [] });
+      } else {
+        send({ type: "done", reply: { kind: "run", nativeId: "native-session", result: { reason: "stop", text: "Finished." } } });
+      }
+    });
+    emit({ type: "approval", callId: "native-call-1", name: "read_file", input: { path: "sample.txt" } });
+  });
+  const runtime = new OpenCodeRuntime();
+  try {
+    await runtime.open(createContext(await dataDirectory(), true, true));
+    const result = await runtime.scope().run(call, { ...oneShotRequest(), allowNativeTools: true }, {
+      requestApproval: async ({ metadata }) => {
+        callbackCount += 1;
+        approvalMetadata.push(metadata);
+        return true;
+      },
+    });
+    expect(result.reason).toBe("stop");
+    expect(callbackCount).toBe(1);
+    expect(approvalMetadata[0]).toMatchObject({ provider: PROVIDER, toolName: "read_file", nativeTool: "read_file" });
+    expect(decisions).toEqual([
+      { type: "decision", callId: "native-call-1", approved: true },
+      { type: "decision", callId: "native-call-malformed", approved: false },
+    ]);
+  } finally {
+    await runtime.close();
+    restore();
+  }
+});
+
+it("does not discover or expose native tools without requestApproval", async () => {
+  let runJob: Job | undefined;
+  const restore = fakeSpawn((job, emit) => {
+    if (job.kind === "models") {
+      emitCatalog(emit);
+      return;
+    }
+    if (job.kind !== "run") throw new Error("Unexpected worker job without native approval.");
+    runJob = job;
+    emit({
+      type: "done",
+      reply: { kind: "run", nativeId: "native-session", result: { reason: "stop", text: "Finished." } } satisfies Reply,
+    });
+  });
+  const runtime = new OpenCodeRuntime();
+  try {
+    await runtime.open(createContext(await dataDirectory(), true, true));
+    const result = await runtime.scope().run(call, { ...oneShotRequest(), allowNativeTools: true });
+    expect(result.reason).toBe("stop");
+    expect(runJob?.kind).toBe("run");
+    if (runJob?.kind === "run") expect(runJob.nativeTools).toEqual([]);
+  } finally {
+    await runtime.close();
+    restore();
+  }
+});
+
 it("uses the selected model context window after stripping its effort variant", async () => {
   let capturedJob: Job | undefined;
   const restore = fakeSpawn((job, emit, _register, env) => {
@@ -348,5 +424,22 @@ it("emits a cancelled tool result before the single finish event when aborting a
     controller.abort();
     await runtime.close();
     restore();
+  }
+});
+
+it("logs failed inference once and keeps cancellation quiet when the logger throws", async () => {
+  const runtime = new OpenCodeRuntime();
+  const logs: string[] = [];
+  await runtime.open({
+    ...createContext(await dataDirectory(), false),
+    log(message) { logs.push(message); throw new Error("broken sink"); },
+  });
+  try {
+    const request = { ...oneShotRequest(), runId: "private-run" };
+    expect((await runtime.scope().run(call, request)).reason).toBe("error");
+    expect((await runtime.scope().run(call, request, { signal: AbortSignal.abort() })).reason).toBe("cancelled");
+    expect(logs).toEqual([expect.stringMatching(/^Inference failed code=permission_denied retryable=false elapsedMs=\d+$/)]);
+  } finally {
+    await runtime.close();
   }
 });

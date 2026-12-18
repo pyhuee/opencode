@@ -15,7 +15,7 @@
       "allowNativeTools": { "type": "boolean" },
       "disabledTools": {
         "type": "array", "uniqueItems": true,
-        "description": "Exact built-in IDs from the installed OpenCode SDK registry.",
+        "description": "OpenCode built-in tool IDs to exclude from ACP permission requests.",
         "items": { "type": "string", "minLength": 1, "pattern": "^[^\\s]+$" }
       },
       "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },

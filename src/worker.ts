@@ -1,7 +1,7 @@
 import type { InferenceError } from "@windline/sdk";
 import type { FromChild, Job, Reply, ToChild } from "./protocol.js";
 import { nativeError } from "./native-errors.js";
-import { runNativeJob } from "./native.js";
+import { runAcpJob } from "./acp.js";
 import { createToolBridge } from "./tools.js";
 
 type IpcProcess = NodeJS.Process & {
@@ -39,13 +39,13 @@ export async function executeJob(
   job: Job,
   signal: AbortSignal,
   emit: (message: FromChild) => void,
-  onRuntime?: (runtime: Parameters<NonNullable<Parameters<typeof runNativeJob>[1]["onRuntime"]>>[0]) => void,
+  onRuntime?: (runtime: Parameters<NonNullable<Parameters<typeof runAcpJob>[1]["onRuntime"]>>[0]) => void,
 ): Promise<Reply> {
   const toolBridge = job.kind === "run"
     ? createToolBridge(job.tools, (message) => emit(message))
     : undefined;
   try {
-    return await runNativeJob(job, {
+    return await runAcpJob(job, {
       signal,
       ...(toolBridge ? { toolBridge } : {}),
       emit: (event) => emit({ type: "event", event }),
@@ -120,7 +120,7 @@ function startWorker(): void {
       activeToolBridge = createToolBridge(raw.job.tools, (message) => send(message));
     }
     const bridge = activeToolBridge;
-    void runNativeJob(raw.job, {
+    void runAcpJob(raw.job, {
       signal: controller.signal,
       ...(bridge ? { toolBridge: bridge } : {}),
       emit: (event) => send({ type: "event", event }),

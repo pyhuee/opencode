@@ -86,12 +86,19 @@ it("persists configured settings on restart and gates only new inference runs", 
   expect(disabled.ok).toBe(true);
   if (!disabled.ok) return;
 
+  expect(findInput(disabled.snapshot.items, "disableOpenCodeTools")?.value).toBe(false);
+  const tools = await settings.change(call, {
+    sessionId: disabled.snapshot.sessionId, delegation: "settings-proof", revision: disabled.snapshot.revision,
+    inputId: "disableOpenCodeTools", mode: "live", op: "set", value: true,
+  });
+  expect(tools.ok).toBe(true);
   await plugin.unload();
   await plugin.init(context);
   const restored = await settings.open(call, { delegation: "settings-proof" });
   expect(restored.ok).toBe(true);
   if (!restored.ok) return;
   expect(findInput(restored.snapshot.items, "handoffTokenCap")?.value).toBe(12_288);
+  expect(findInput(restored.snapshot.items, "disableOpenCodeTools")?.value).toBe(true);
   expect(findInput(restored.snapshot.items, "enabled")?.value).toBe(false);
 
   const cleared = await settings.change(call, {

@@ -15,6 +15,7 @@ export type { CompactionReport, ContextHandoff, HandoffEntry, HandoffEntryPart, 
 export type Auth = {
   providers: Record<string, { apiKey: string; baseURL?: string }>;
   fingerprint: string;
+  definitions?: Record<string, import("./profile.js").Provider>;
 };
 
 export type Prompt = {
@@ -39,10 +40,12 @@ export type Job =
       outputSchema?: JsonSchema;
       tools: InferenceToolSpec[];
       nativeTools?: NativeTool[];
+      disableOpenCodeTools?: boolean;
+      disabledTools?: string[];
       prompt: Prompt;
       resume?: string;
     }
-  | { kind: "compact"; auth: Auth; model: string; resume: string };
+  | { kind: "compact"; disableOpenCodeTools?: boolean; disabledTools?: string[]; auth: Auth; model: string; resume: string };
 
 export type Reply =
   | { kind: "tools"; tools: NativeTool[] }

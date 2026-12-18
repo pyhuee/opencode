@@ -1,6 +1,29 @@
 # @windline/opencode
 
-`windline-opencode` provides Windline's `inference@1` scope through the Promise API in `@opencode/sdk` 2.5.1. Each job runs OpenCode in an isolated Bun child with a private database under the plugin data directory. The adapter does not launch the OpenCode CLI or use its account database, global config, or shared server.
+`windline-opencode` runs the installed OpenCode CLI through Agent Client Protocol (ACP) over stdio. Put `opencode` on the Windline runtime's PATH. Tested with OpenCode 2.5.1. Each job gets a private configuration and working directory. Sessions resume from Windline's own OpenCode databases.
+
+## Installed plugin
+
+Grant your UI account access once, then check the ACP catalog.
+
+```sh
+windline plugin ui setup <user-id> windline-opencode --settings
+windline plugin opencode models
+```
+
+OpenCode free models can be selected without login. Upstream free usage limits still apply. A private profile can receive a different quota response from your personal OpenCode CLI.
+
+To import an OpenAI-compatible provider from a trusted OpenCode JSON file, replace `cpa` with its provider ID.
+
+```sh
+windline plugin opencode import cpa "$HOME/.config/opencode/opencode.json"
+windline plugin opencode status cpa --json
+windline plugin opencode models
+```
+
+Import copies the provider name, endpoint, model IDs and labels into `$WINDLINE_HOME/data/windline-opencode/config/opencode.json`. Reimport replaces that entry. A literal API key is stored separately in the plugin's plaintext credential store unless the provider is configured in Windline. Only import providers whose endpoints you trust. Host plugins, permission rules, OAuth accounts, and other providers stay outside Windline. Import accepts strict JSON and the `@ai-sdk/openai-compatible` adapter. Use Windline settings for environment and secret references.
+
+The worker writes an isolated, mode-0600 OpenCode configuration for each invocation and removes its temporary home afterward. Discovery sees all providers. Inference receives only the selected provider's Windline credentials. The personal OpenCode config is never rewritten.
 
 ## Local setup
 
@@ -55,9 +78,9 @@ apiKeyEnv = "OPENAI_API_KEY"
 
 ## Runtime settings
 
-The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active runs and model discovery continue. Only these two non-secret overrides persist across plugin and Core restarts in `data/windline-opencode/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-opencode.read` and `settings.providers.windline-opencode.write`, delegated to this provider. API keys, provider auth settings, and isolation paths are not exposed by `settings@1`.
+The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active runs and model discovery continue. These non-secret overrides persist across plugin and Core restarts in `data/windline-opencode/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-opencode.read` and `settings.providers.windline-opencode.write`, delegated to this provider. API keys, provider auth settings, and isolation paths are not exposed by `settings@1`.
 
-The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not import host OpenCode credentials. `secret@1` is used only for `apiKeySecret`.
+The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not automatically read host OpenCode credentials. `secret@1` is used only for `apiKeySecret`.
 
 The `login` command reads the key from hidden terminal input or stdin, never from an argument. It stores plaintext JSON in the plugin data directory's `auth/` folder. The folder uses mode `0700` and the key file `0600`; the stored key is not encrypted. A literal `apiKey` in `config.toml` is also plaintext. Use `apiKeyEnv` or `apiKeySecret` when you do not want the key in config.
 
@@ -73,7 +96,7 @@ bun ../core/bin/windline.ts plugin opencode logout openai --json
 bun ../core/bin/windline.ts plugin opencode login openai
 ```
 
-`models` returns the SDK 2.5.1 bundled catalog after provider plugins activate. The SDK is created with `models.fetch: false`, so discovery does not refresh the catalog over the network. A listed model may still need credentials, be unavailable, or have no remaining quota. Free catalog entries and their upstream limits can change.
+`models` lists the model choices returned by ACP. Discovery disables background catalog downloads. A listed model can still be unavailable upstream or out of quota.
 
 Model IDs use the exact form `provider/model` or `provider/model#variant`, with provider and model IDs from `models`. For example, the pinned free model is `opencode/deepseek-v4.1-flash-free`. An explicit `#variant` selects that catalog variant and cannot be combined with a reasoning effort. When an effort is requested, the adapter chooses the next supported level at or above it; if the request exceeds the model's highest supported level, it uses that highest level. If the catalog exposes no recognized effort variants, the request has no effect and the result omits `effortUsed`.
 
@@ -130,9 +153,13 @@ Reply with exactly READY again.
 EOF
 ```
 
-`session resume` reads one follow-up per line and exits on EOF. Agent asks before each registered Windline tool call. OpenCode built-ins are disabled by default.
+`session resume` reads one follow-up per line and exits on EOF. Agent asks before each registered Windline tool call. OpenCode advertises built-ins by default. Windline rejects execution unless native tools are enabled and approved.
 
 ## Built-in tools
+
+**Disable OpenCode Tools** defaults to off in OpenCode settings. Turn it on to hide built-ins on subsequent requests. This leaves Windline tools available. Some free models returned HTTP 429 when built-ins were hidden in testing. Clearing the setting restores the default. The setting persists across restarts.
+
+ACP reports reasoning levels for the currently selected model. Discovery checks each model in a temporary session so the UI can offer the supported levels. The adapter forwards thought chunks when OpenCode emits them.
 
 To enable OpenCode built-ins, grant `inference.native_tools.use` to both the session user and the Agent service user. Enable both settings below in the Windline home configuration. This example excludes shell access and file changes.
 
@@ -145,31 +172,17 @@ allowNativeTools = true
 disabledTools = ["shell", "write", "edit", "patch", "opencode_worktree_create", "opencode_worktree_remove"]
 ```
 
-Windline reads the built-in tool registry from the installed OpenCode SDK in an isolated worker. With native tools enabled, an omitted or empty `disabledTools` list makes **every registered built-in eligible**, including tools added by later SDK versions. The provider reports enabled names through `getCapabilities`. Use exact tool IDs to exclude individual built-ins. Unknown names have no effect. Model and provider support can further limit what is available.
-
-The installed SDK reported the following IDs during testing.
-
-| Category | Built-ins |
-| --- | --- |
-| Files and commands | `read`, `glob`, `grep`, `shell`, `edit`, `write`, `patch` |
-| Web and skills | `webfetch`, `websearch`, `skill` |
-| Questions, delegation and models | `question`, `subagent`, `opencode_models`, `classify` |
-| Media | `generate_image`, `generate_video` |
-| Sessions | `opencode_session_rename`, `opencode_session_move`, `opencode_session_interrupt` |
-| Worktrees | `opencode_worktree_create`, `opencode_worktree_list`, `opencode_worktree_remove` |
-| MCP | `opencode_list_mcp_events`, `opencode_list_mcp_resources`, `opencode_read_mcp_resource` |
-
-Windline removes disabled tools before the model request. Each remaining built-in waits for an `AgentInteraction` approval before execution. An approved `question` also asks for the user's answer through Agent. Direct inference callers supply `allowNativeTools: true` and `requestApproval` to expose built-ins, plus `requestUserInput` to answer questions. The adapter dismisses unanswered questions. OpenCode still operates in its private workspace and uses the configured provider. Model-specific tools may need compatible models, credentials or a Git workspace.
+Windline uses an explicit list of mediated native tools (`read`, `glob`, `grep`, `shell`, `write`, `edit`, `patch`, `webfetch`, `websearch`, `question`). OpenCode may expose a subset for the model. Each enabled call requires a Windline permission decision. Denying a permission can interrupt the turn. Question forms use ACP elicitation. Windline tools are served separately over a per-job loopback MCP endpoint, with Code Mode disabled so each call reaches the Windline tool handler directly.
 
 ## Sessions, media, and compaction
 
 The adapter resumes an OpenCode session only when its model, workspace, system prompt, tool definitions, and Windline handoff still match. Otherwise it starts a new native session and imports selected whole handoff entries in transcript order. The history cap defaults to 16,000 tokens and is bounded by the model context window, leaving room for new input. Omitted entry IDs are listed in the handoff header; imported history is marked untrusted. Earlier attachment bytes are not replayed and appear only as labels.
 
-Current-turn image and file attachments are forwarded as MIME-typed data URIs. Each attachment is limited to 20 MiB. The model and provider must support the attachment's media type; `supportsImages` reflects image input advertised in the catalog. Only current-turn media bytes are sent.
+Current-turn image and file attachments are forwarded as ACP image or embedded resource blocks. Each attachment is limited to 20 MiB. The model and provider must support the attachment's media type. Only current-turn media bytes are sent.
 
-OpenCode project discovery, instruction files, automations and automatic/background compaction are disabled. The provider supports structured output by asking for JSON matching the supplied schema, then parsing and validating the response with JSON Schema 2020. Invalid JSON or schema mismatches return a provider error; the schema does not guarantee upstream model compliance.
+OpenCode project config, title generation and automatic compaction are disabled. ACP receives token limits as prompt instructions. The provider supports structured output by asking for JSON matching the supplied schema, then parsing and validating the response with JSON Schema 2020. Invalid JSON or schema mismatches return a provider error; the schema does not guarantee upstream model compliance.
 
-Explicit native compaction uses a compatible cached session and a built-in instruction to summarize earlier conversation. It reports `owner: "harness"`, provider `windline-opencode`, and the last seen handoff entry as its boundary. If OpenCode returns no readable summary, the report has `summary: null`; the adapter does not make a second summarization request. Caller-supplied compaction instructions are unsupported and make compaction unavailable. A matching Windline compaction can continue in the same native session; an incompatible one rebuilds from the handoff under the history budget.
+Explicit native compaction uses a compatible cached session and the ACP `/compact` command. When ACP reports completion without summary text, Windline reads the latest completed summary from that session’s private SQLite database. It reports `owner: "harness"`, provider `windline-opencode`, and the last seen handoff entry as its boundary. If OpenCode returns no readable summary, the report has `summary: null`; the adapter does not make a second summarization request. Caller-supplied compaction instructions are unsupported and make compaction unavailable. A matching Windline compaction can continue in the same native session; an incompatible one rebuilds from the handoff under the history budget.
 
 ## Testing
 
