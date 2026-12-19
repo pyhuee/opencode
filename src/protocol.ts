@@ -24,6 +24,19 @@ export type Prompt = {
   history?: { role: "user" | "assistant"; text: string }[];
 };
 
+export const nativeToolIds: readonly string[] = [
+  "read",
+  "glob",
+  "grep",
+  "shell",
+  "write",
+  "edit",
+  "patch",
+  "webfetch",
+  "websearch",
+  "question",
+];
+
 export type NativeTool = { name: string; permission: string };
 
 export type Job =

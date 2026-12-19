@@ -214,9 +214,16 @@ async function listStoredKeyFiles(context: PluginContext): Promise<StoredKey[]> 
   return result;
 }
 
-export async function storeOpenCodeApiKey(context: PluginContext, providerID: string, value: unknown): Promise<void> {
+export function encodeStoredKey(providerID: string, value: unknown): string {
   if (!isOpenCodeProviderId(providerID)) inferenceError("invalid_request", "The OpenCode provider id is invalid.");
   const apiKey = validateOpenCodeApiKey(value, providerID);
+  const content = JSON.stringify({ version: 1, providerID, apiKey });
+  if (!apiKey.trim() || Buffer.byteLength(content) > 16_384) inferenceError("invalid_request", "Invalid API key length.");
+  return content;
+}
+
+export async function storeOpenCodeApiKey(context: PluginContext, providerID: string, value: unknown): Promise<void> {
+  const content = encodeStoredKey(providerID, value);
   const directory = await ensureAuthDirectory(context);
   const target = storedKeyPath(context, providerID);
   try {
@@ -234,7 +241,7 @@ export async function storeOpenCodeApiKey(context: PluginContext, providerID: st
     0o600,
   );
   try {
-    await handle.writeFile(JSON.stringify({ version: 1, providerID, apiKey }), "utf8");
+    await handle.writeFile(content, "utf8");
     await handle.chmod(0o600);
     await handle.sync();
     await handle.close();
@@ -323,7 +330,7 @@ function selectedProvider(model?: string): string | undefined {
   return providerID;
 }
 
-function hasCredentialSource(entry: RecordValue): boolean {
+export function hasCredentialSource(entry: RecordValue): boolean {
   return ["apiKey", "apiKeyEnv", "apiKeySecret"].some((field) => entry[field] !== undefined);
 }
 
@@ -376,15 +383,16 @@ async function resolveProvider(
 }
 
 /** Resolves configured and CLI-managed provider credentials without returning their source values in metadata. */
-export async function resolveAuth(context: PluginContext, model?: string): Promise<Auth> {
+export async function resolveAuth(context: PluginContext, model?: string, disabled: ReadonlySet<string> = new Set()): Promise<Auth> {
   const selected = selectedProvider(model);
+  if (selected && disabled.has(selected)) inferenceError("provider_unavailable", "This OpenCode provider is disabled in Settings.");
   const configProviders = record(context.config.providers);
   const output: Auth["providers"] = Object.create(null) as Auth["providers"];
   const fingerprintRows: Array<[string, string, string | null]> = [];
   const configuredIDs = new Set<string>();
 
   const configuredEntries = Object.entries(configProviders ?? {})
-    .filter(([providerID]) => isOpenCodeProviderId(providerID))
+    .filter(([providerID]) => isOpenCodeProviderId(providerID) && !disabled.has(providerID))
     .filter(([providerID]) => selected === undefined || providerID === selected)
     .sort(([a], [b]) => a.localeCompare(b));
 
@@ -418,14 +426,14 @@ export async function resolveAuth(context: PluginContext, model?: string): Promi
     let storedKeys: StoredKey[] = [];
     try { storedKeys = await listStoredKeyFiles(context); } catch { /* Configured credentials remain usable. */ }
     for (const stored of storedKeys) {
-      if (configuredIDs.has(stored.providerID) || output[stored.providerID]) continue;
+      if (disabled.has(stored.providerID) || configuredIDs.has(stored.providerID) || output[stored.providerID]) continue;
       output[stored.providerID] = { apiKey: stored.apiKey };
       fingerprintRows.push([stored.providerID, hash(stored.apiKey), null]);
     }
   }
 
   const imported = await providers(context.dataDir);
-  const definitions = Object.fromEntries(Object.entries(imported).filter(([id]) => !selected || id === selected));
+  const definitions = Object.fromEntries(Object.entries(imported).filter(([id]) => !disabled.has(id) && (!selected || id === selected)));
   fingerprintRows.sort(([a], [b]) => a.localeCompare(b));
   return {
     providers: output,

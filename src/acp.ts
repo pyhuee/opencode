@@ -5,7 +5,7 @@ import { Readable } from "node:stream";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { InferenceStreamEvent, InferenceRunResult, ReasoningEffort } from "@windline/sdk";
-import type { Job, Reply } from "./protocol.js";
+import { nativeToolIds, type Job, type Reply } from "./protocol.js";
 import type { ToolBridge } from "./tools.js";
 import { serveTools } from "./mcp.js";
 
@@ -34,18 +34,6 @@ function summaryFromDatabase(path: string, id: string): string | null {
   }
 }
 
-const native = [
-  "read",
-  "glob",
-  "grep",
-  "shell",
-  "write",
-  "edit",
-  "patch",
-  "webfetch",
-  "websearch",
-  "question",
-];
 const levels: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 
 function choices(reply: Wire, id: string): Wire[] {
@@ -56,7 +44,7 @@ function choices(reply: Wire, id: string): Wire[] {
 
 export async function runAcpJob(job: Job, options: Options): Promise<Reply> {
   if (job.kind === "tools")
-    return { kind: "tools", tools: native.map((name) => ({ name, permission: name })) };
+    return { kind: "tools", tools: nativeToolIds.map((name) => ({ name, permission: name })) };
   const bin = process.env.WINDLINE_OPENCODE_BIN;
   const db = process.env.OPENCODE_DB;
   if (!bin || !db) throw { code: "provider_unavailable" };

@@ -1,8 +1,9 @@
 import { afterEach, expect, it } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { InferenceScopeProvider, PluginContext, SettingInput, SettingsItem, SettingsScopeProvider } from "@windline/sdk";
+import type { InferenceScopeProvider, PluginContext, SettingInput, SettingsItem, SettingsResult, SettingsScopeProvider } from "@windline/sdk";
+import { resolveAuth } from "../src/auth.js";
 import plugin from "../src/index.js";
 
 const roots: string[] = [];
@@ -29,18 +30,22 @@ function provider<T extends object>(scope: object): T {
   }) as T;
 }
 
-it("persists configured settings on restart and gates only new inference runs", async () => {
+async function testContext(config: Record<string, unknown>): Promise<PluginContext> {
   const root = await mkdtemp(join(tmpdir(), "windline-opencode-settings-"));
   roots.push(root);
-  const context = {
+  return {
     name: "windline-opencode",
-    config: { handoffTokenCap: 24_000, providers: {} },
+    config,
     dataDir: join(root, "plugin-data"),
     permissions: { check: () => ({ allowed: true }) },
     tokens: { verifyDelegation: () => ({ userId: "settings-test-user", permissions: ["settings.providers.*"] }) },
     scopes: { providers: () => [], call: async () => undefined, as: () => undefined },
     emit: async () => ({ cancelled: false, cancels: [], errors: [] }),
   } as unknown as PluginContext;
+}
+
+it("persists configured settings on restart and gates only new inference runs", async () => {
+  const context = await testContext({ handoffTokenCap: 24_000, providers: {} });
   await plugin.init(context);
 
   const call = { caller: "settings-test" };
@@ -138,4 +143,60 @@ it("persists configured settings on restart and gates only new inference runs", 
   expect(enabledReset.ok).toBe(true);
   if (!enabledReset.ok) return;
   expect(findInput(enabledReset.snapshot.items, "enabled")?.value).toBe(true);
+});
+
+it("manages provider logins, cache lifetime and tool exclusions through settings", async () => {
+  const context = await testContext({
+    providers: { managed: { apiKey: "startup-value" } },
+    allowNativeTools: true, disabledTools: ["shell"], sessionCacheTtlDays: 45,
+  });
+  await plugin.init(context);
+  const settings = provider<SettingsScopeProvider>(plugin.scopes["settings@1"]!);
+  const call = { caller: "settings-test" };
+  const delegation = "settings-proof";
+  const checked = (result: SettingsResult) => {
+    expect(JSON.stringify(result)).not.toContain("startup-value");
+    expect(JSON.stringify(result)).not.toContain("local-value");
+    if (!result.ok) throw new Error(result.code);
+    return result.snapshot;
+  };
+  let view = checked(await settings.open(call, { delegation }));
+  const edit = () => ({ delegation, revision: view.revision, sessionId: view.sessionId });
+  expect(findInput(view.items, "sessionCacheTtlDays")?.value).toBe(45);
+  expect(findInput(view.items, "apiKey.managed")).toBeUndefined();
+  expect(findInput(view.items, "tool.shell")).toMatchObject({ value: false, disabled: true });
+  expect(await settings.change(call, {
+    ...edit(), inputId: "tool.shell", mode: "live", op: "set", value: true,
+  })).toMatchObject({ ok: false, code: "DISABLED" });
+  view = checked(await settings.change(call, {
+    ...edit(), inputId: "providerIds", mode: "configured", op: "set", value: "custom-id",
+  }));
+  view = checked(await settings.change(call, {
+    ...edit(), inputId: "sessionCacheTtlDays", mode: "configured", op: "set", value: 7,
+  }));
+  view = checked(await settings.save(call, edit()));
+  expect(findInput(view.items, "apiKey.custom-id")).toMatchObject({ type: "secret", isSet: false });
+  expect(await settings.change(call, {
+    ...edit(), inputId: "apiKey.custom-id", mode: "live", op: "set", value: "{env:local-value}",
+  })).toMatchObject({ ok: false, code: "INVALID" });
+  view = checked(await settings.refresh(call, { delegation, sessionId: view.sessionId }));
+  view = checked(await settings.change(call, {
+    ...edit(), inputId: "apiKey.custom-id", mode: "live", op: "set", value: "local-value",
+  }));
+  for (const inputId of ["tool.read", "provider.custom-id"]) {
+    view = checked(await settings.change(call, { ...edit(), inputId, mode: "live", op: "set", value: false }));
+  }
+  expect(await readFile(join(context.dataDir, "settings.json"), "utf8")).not.toContain("local-value");
+  await plugin.unload();
+  await plugin.init(context);
+  view = checked(await settings.open(call, { delegation }));
+  expect(findInput(view.items, "tool.read")?.value).toBe(false);
+  expect(findInput(view.items, "provider.custom-id")?.value).toBe(false);
+  expect(findInput(view.items, "sessionCacheTtlDays")?.value).toBe(7);
+  expect(findInput(view.items, "apiKey.custom-id")).toMatchObject({ isSet: true });
+  expect((await resolveAuth(context, "custom-id/foo")).providers["custom-id"]?.apiKey).toBe("local-value");
+  view = checked(await settings.change(call, { ...edit(), inputId: "apiKey.custom-id", mode: "live", op: "clear" }));
+  expect(findInput(view.items, "apiKey.custom-id")).toMatchObject({ isSet: false });
+  expect((await resolveAuth(context)).providers["custom-id"]).toBeUndefined();
+  expect((await resolveAuth(context)).providers.managed?.apiKey).toBe("startup-value");
 });

@@ -2,6 +2,7 @@ import { importProvider } from "./profile.js";
 import { createInterface } from "node:readline";
 import type { ModelInfo, PluginContext, PluginRunInvocation } from "@windline/sdk";
 import {
+  hasCredentialSource,
   isOpenCodeProviderId,
   openCodeAuthInternals,
   removeOpenCodeApiKey,
@@ -37,7 +38,7 @@ function isConfiguredCredential(context: PluginContext, providerID: string): boo
   if (!isObject(providers)) return false;
   const provider = providers[providerID];
   if (!isObject(provider)) return false;
-  return ["apiKey", "apiKeyEnv", "apiKeySecret"].some((field) => provider[field] !== undefined);
+  return hasCredentialSource(provider);
 }
 
 function errorCode(error: unknown): string | undefined {

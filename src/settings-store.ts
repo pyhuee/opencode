@@ -3,45 +3,66 @@ import { constants as fsConstants } from "node:fs";
 import { chmod, lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SettingsPatch } from "@windline/sdk";
+import { isOpenCodeProviderId } from "./auth.js";
+import { nativeToolIds } from "./protocol.js";
 
 export type RuntimeSettings = {
   handoffTokenCap?: number;
+  sessionCacheTtlDays?: number;
+  providerIds?: string;
+  [key: `provider.${string}`]: boolean | undefined;
+  [key: `tool.${string}`]: boolean | undefined;
   enabled?: boolean;
   disableOpenCodeTools?: boolean;
 };
 
 const SETTINGS_FILE = "settings.json";
-const MAX_SETTINGS_BYTES = 4_096;
+const MAX_SETTINGS_BYTES = 65_536;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseSettings(value: unknown): RuntimeSettings {
-  if (!isRecord(value) || value.version !== 1 || !isRecord(value.values)) {
-    throw new Error("Runtime settings file is invalid.");
+export function providerIds(text = ""): string[] {
+  return text.split(/\r?\n/).map((id) => id.trim()).filter(Boolean);
+}
+
+export function disabledProviderIds(values: Readonly<RuntimeSettings>): Set<string> {
+  const disabled = new Set<string>();
+  for (const [key, value] of Object.entries(values)) {
+    if (key.startsWith("provider.") && value === false) disabled.add(key.slice("provider.".length));
   }
-  const stored = value.values;
-  if (Object.keys(stored).some((key) => key !== "handoffTokenCap" && key !== "enabled" && key !== "disableOpenCodeTools")) {
-    throw new Error("Runtime settings file is invalid.");
+  return disabled;
+}
+
+export function invalidSetting(id: string, value: unknown): string | undefined {
+  if (value === undefined) return;
+  if (id === "handoffTokenCap" || id === "sessionCacheTtlDays") {
+    const [min, max] = id === "handoffTokenCap" ? [1_024, 64_000] : [1, 365];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max) return;
+    return `Use an integer from ${min} to ${max}.`;
   }
-  const result: RuntimeSettings = {};
-  if (Object.hasOwn(stored, "handoffTokenCap")) {
-    const cap = stored.handoffTokenCap;
-    if (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 1_024 || cap > 64_000) {
-      throw new Error("Runtime settings file is invalid.");
+  if (id === "providerIds") {
+    if (typeof value === "string" && value.length <= 4096) {
+      const ids = providerIds(value);
+      if (ids.every(isOpenCodeProviderId) && new Set(ids).size === ids.length) return;
     }
-    result.handoffTokenCap = cap;
+    return "Enter unique provider IDs, one per line. Start with a letter or digit and use letters, digits, dots, underscores or hyphens.";
   }
-  if (Object.hasOwn(stored, "disableOpenCodeTools")) {
-    if (typeof stored.disableOpenCodeTools !== "boolean") throw new Error("Runtime settings file is invalid.");
-    result.disableOpenCodeTools = stored.disableOpenCodeTools;
+  if (id === "enabled" || id === "disableOpenCodeTools" ||
+      (id.startsWith("tool.") && nativeToolIds.includes(id.slice("tool.".length))) ||
+      (id.startsWith("provider.") && isOpenCodeProviderId(id.slice("provider.".length)))) {
+    return typeof value === "boolean" ? undefined : "Choose true or false.";
   }
-  if (Object.hasOwn(stored, "enabled")) {
-    if (typeof stored.enabled !== "boolean") throw new Error("Runtime settings file is invalid.");
-    result.enabled = stored.enabled;
+  return "Unsupported setting.";
+}
+
+function parseSettings(value: unknown): RuntimeSettings {
+  if (!isRecord(value) || value.version !== 1 || !isRecord(value.values) ||
+      Object.entries(value.values).some(([id, setting]) => invalidSetting(id, setting))) {
+    throw new Error("Runtime settings file is invalid.");
   }
-  return result;
+  return value.values as RuntimeSettings;
 }
 
 export class RuntimeSettingsStore {
@@ -56,27 +77,19 @@ export class RuntimeSettingsStore {
     return new RuntimeSettingsStore(dataDir, await readSettings(join(dataDir, SETTINGS_FILE)));
   }
 
-  patch(): SettingsPatch {
-    return { ...this.values };
+  current(): Readonly<RuntimeSettings> {
+    return this.values;
   }
 
   async apply(patch: SettingsPatch): Promise<void> {
     const update = this.pending.then(async () => {
       if (Object.keys(patch).length === 0) return;
-      const next = { ...this.values };
+      const values: Record<string, unknown> = { ...this.values };
       for (const [key, value] of Object.entries(patch)) {
-        if (key === "handoffTokenCap") {
-          if (value === undefined) delete next.handoffTokenCap;
-          else if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1_024 && value <= 64_000) next.handoffTokenCap = value;
-          else throw new TypeError("Invalid handoff token cap.");
-        } else if (key === "enabled" || key === "disableOpenCodeTools") {
-          if (value === undefined) delete next[key];
-          else if (typeof value === "boolean") next[key] = value;
-          else throw new TypeError("Invalid enabled setting.");
-        } else {
-          throw new TypeError(`Unsupported setting: ${key}.`);
-        }
+        if (value === undefined || (key.startsWith("provider.") && value === true)) delete values[key];
+        else values[key] = value;
       }
+      const next = parseSettings({ version: 1, values });
       await writeSettings(join(this.dataDir, SETTINGS_FILE), next);
       this.values = next;
     });
@@ -104,6 +117,8 @@ async function readSettings(path: string): Promise<RuntimeSettings> {
 }
 
 async function writeSettings(path: string, values: RuntimeSettings): Promise<void> {
+  const content = JSON.stringify({ version: 1, values });
+  if (Buffer.byteLength(content) > MAX_SETTINGS_BYTES) throw new Error("Runtime settings are too large.");
   const directory = dirname(path);
   await ensurePrivateDirectory(directory);
 
@@ -113,7 +128,7 @@ async function writeSettings(path: string, values: RuntimeSettings): Promise<voi
     handle = await open(temporaryPath,
       fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY | (fsConstants.O_NOFOLLOW ?? 0),
       0o600);
-    await handle.writeFile(JSON.stringify({ version: 1, values }), "utf8");
+    await handle.writeFile(content, "utf8");
     await handle.sync();
     await handle.close();
     handle = undefined;

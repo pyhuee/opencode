@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { CallInfo, InferenceRunRequest, PluginContext } from "@windline/sdk";
 import type { Job, Reply } from "../src/protocol.js";
 import { OpenCodeError } from "../src/errors.js";
+import { RuntimeSettingsStore } from "../src/settings-store.js";
 import { OpenCodeRuntime, modelsFromReply, PROVIDER } from "../src/runtime.js";
 
 type WorkerMessage = (message: unknown) => void;
@@ -441,5 +442,47 @@ it("logs failed inference once and keeps cancellation quiet when the logger thro
     expect(logs).toEqual([expect.stringMatching(/^Inference failed code=permission_denied retryable=false elapsedMs=\d+$/)]);
   } finally {
     await runtime.close();
+  }
+});
+
+it("applies provider and tool toggles to discovery, credentials and inference", async () => {
+  const dataDir = await dataDirectory();
+  const store = await RuntimeSettingsStore.open(dataDir);
+  const runtime = new OpenCodeRuntime(store);
+  const context = createContext(dataDir, true, true);
+  Object.assign(context.config, { providers: { opencode: { apiKey: "test-key" } }, disabledTools: ["shell"] });
+  let discovered: string[] = [];
+  let runJob: Extract<Job, { kind: "run" }> | undefined;
+  const restore = fakeSpawn((job, emit) => {
+    if (job.kind === "models") {
+      discovered = Object.keys(job.auth.providers);
+      return emitCatalog(emit);
+    }
+    if (job.kind === "tools") {
+      const tools = ["read", "shell", "glob"].map((name) => ({ name, permission: name }));
+      return emit({ type: "done", reply: { kind: "tools", tools } });
+    }
+    if (job.kind !== "run") throw new Error("Unexpected worker call");
+    runJob = job;
+    emit({ type: "done", reply: { kind: "run", nativeId: "native-session", result: { reason: "stop", text: "done" } } });
+  });
+  try {
+    await runtime.open(context);
+    const scope = runtime.scope();
+    await store.apply({ "provider.opencode": false, "tool.read": false });
+    expect(await scope.listModels(call)).toEqual([]);
+    expect(discovered).toEqual([]);
+    expect((await scope.run(call, oneShotRequest())).error?.code).toBe("provider_unavailable");
+    expect(runJob).toBeUndefined();
+    await store.apply({ "provider.opencode": true });
+    expect((await scope.listModels(call)).length).toBe(1);
+    expect(discovered).toEqual(["opencode"]);
+    expect((await scope.getCapabilities(call)).unmediatedNativeTools?.map((tool) => tool.name)).toEqual(["glob"]);
+    await scope.run(call, { ...oneShotRequest(), allowNativeTools: true }, { requestApproval: async () => true });
+    expect(runJob?.disabledTools).toEqual(["shell", "read"]);
+    expect(runJob?.nativeTools?.map((tool) => tool.name)).toEqual(["glob"]);
+  } finally {
+    await runtime.close();
+    restore();
   }
 });

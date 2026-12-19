@@ -23,7 +23,7 @@ windline plugin opencode models
 
 Import copies the provider name, endpoint, model IDs and labels into `$WINDLINE_HOME/data/windline-opencode/config/opencode.json`. Reimport replaces that entry. A literal API key is stored separately in the plugin's plaintext credential store unless the provider is configured in Windline. Only import providers whose endpoints you trust. Host plugins, permission rules, OAuth accounts, and other providers stay outside Windline. Import accepts strict JSON and the `@ai-sdk/openai-compatible` adapter. Use Windline settings for environment and secret references.
 
-The worker writes an isolated, mode-0600 OpenCode configuration for each invocation and removes its temporary home afterward. Discovery sees all providers. Inference receives only the selected provider's Windline credentials. The personal OpenCode config is never rewritten.
+The worker writes an isolated, mode-0600 OpenCode configuration for each invocation and removes its temporary home afterward. Discovery sees enabled providers. Inference receives only the selected provider's Windline credentials. The personal OpenCode config is never rewritten.
 
 ## Local setup
 
@@ -78,7 +78,16 @@ apiKeyEnv = "OPENAI_API_KEY"
 
 ## Runtime settings
 
-The provider exposes `settings@1` with a configured handoff history token cap and a live switch for accepting new inference runs. Saving the cap applies it to subsequent runs. Turning off new runs rejects new inference calls while active runs and model discovery continue. These non-secret overrides persist across plugin and Core restarts in `data/windline-opencode/settings.json`; the directory is mode `0700` and the file is mode `0600`. Clearing the cap restores its startup config value or the 16,000-token default; clearing the live switch re-enables inference. Runtime settings do not rewrite `config.toml`. Settings clients need `settings.providers.windline-opencode.read` and `settings.providers.windline-opencode.write`, delegated to this provider. API keys, provider auth settings, and isolation paths are not exposed by `settings@1`.
+Open **Settings → OpenCode** with delegated `settings.providers.windline-opencode.read` and `settings.providers.windline-opencode.write` permissions. These shared controls affect every user of this plugin. Grant write access only to people trusted to manage provider credentials.
+
+- Save **Handoff history token cap** and **Session cache lifetime** to change the history budget and inactive session reuse period for subsequent requests. Clear either field to restore its startup value.
+- **Accept new inference runs** takes effect immediately. Disabling it lets active runs and model discovery continue.
+- **Built-in tools** lets you turn individual tools off or back on within the startup policy. The master switch hides all built-ins while preserving individual choices. The switches cannot grant native tool permissions or override `disabledTools`.
+- **Providers** lists OpenCode, configured and imported providers, local logins and disabled providers. Enter additional OpenCode IDs such as `openai` in **Additional provider IDs**, one per line, and save to show their controls. Adding an ID does not install a model or change its endpoint. Use the CLI import command for custom providers.
+- **Enable provider** controls model discovery, inference and compaction for that provider. Switching it off preserves the key and omits the provider's credentials from new jobs. Re-enable it to use the provider again.
+- **API key** replaces the provider's local login immediately. Clearing it removes the same credential as `logout`. Settings shows only whether a local key is set. Providers with `apiKey`, `apiKeyEnv` or `apiKeySecret` use the configured source and have no editable key field. Verify any custom endpoint in startup config or the imported profile before adding a key.
+
+Non-secret overrides persist across restarts in `data/windline-opencode/settings.json` (mode `0600` in a `0700` directory). Settings leaves `config.toml` unchanged. The API key field uses the same plaintext credential files as the CLI.
 
 The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not automatically read host OpenCode credentials. `secret@1` is used only for `apiKeySecret`.
 
