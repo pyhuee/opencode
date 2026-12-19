@@ -1,3 +1,4 @@
+import { destination, isLink, readSecretValue, removeSecret, stageSecret, type SecretLink } from "./secrets.js";
 import { providers } from "./profile.js";
 import { createHash } from "node:crypto";
 import { constants as FS_CONSTANTS } from "node:fs";
@@ -24,7 +25,7 @@ const INFERENCE_ERROR_CODES = new Set<InferenceError["code"]>([
 ]);
 
 type RecordValue = Record<string, unknown>;
-type StoredKey = { providerID: string; apiKey: string };
+type StoredKey = { providerID: string } & ({ apiKey: string; ref?: never } | { ref: SecretLink; apiKey?: never });
 
 function isRecord(value: unknown): value is RecordValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -149,7 +150,21 @@ function isInferenceError(error: unknown): error is InferenceError {
     typeof error.message === "string";
 }
 
-async function readStoredKeyFile(context: PluginContext, providerID: string): Promise<string | undefined> {
+async function readStoredKeyFile(context: PluginContext, providerID: string) {
+  const record = await readRecord(context, providerID);
+  if (!record) return;
+  return record.ref ? validateOpenCodeApiKey(await readSecretValue(context, record.ref), providerID) : record.apiKey;
+}
+
+function parseRecord(parsed: unknown, providerID: string): StoredKey {
+  if (isRecord(parsed) && parsed.providerID === providerID) {
+    if (parsed.version === 2 && isLink(parsed.ref)) return { providerID, ref: parsed.ref };
+    if (parsed.version === 1) return { providerID, apiKey: validateOpenCodeApiKey(parsed.apiKey, providerID) };
+  }
+  return inferenceError("provider_unavailable", "The OpenCode credential file is invalid.");
+}
+
+async function readRecord(context: PluginContext, providerID: string): Promise<StoredKey | undefined> {
   await ensureAuthDirectory(context);
   const path = storedKeyPath(context, providerID);
   let stat;
@@ -169,10 +184,7 @@ async function readStoredKeyFile(context: PluginContext, providerID: string): Pr
       inferenceError("provider_unavailable", "The OpenCode credential file is invalid.");
     }
     const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
-    if (!isRecord(parsed) || parsed.version !== 1 || parsed.providerID !== providerID) {
-      inferenceError("provider_unavailable", "The OpenCode credential file is invalid.");
-    }
-    return validateOpenCodeApiKey(parsed.apiKey, providerID);
+    return parseRecord(parsed, providerID);
   } finally {
     await handle.close();
   }
@@ -200,10 +212,10 @@ async function listStoredKeyFiles(context: PluginContext): Promise<StoredKey[]> 
       } finally {
         await handle.close();
       }
-      if (!isRecord(parsed) || parsed.version !== 1 || typeof parsed.providerID !== "string") continue;
+      if (!isRecord(parsed) || typeof parsed.providerID !== "string") continue;
       if (!isOpenCodeProviderId(parsed.providerID) || filename !== `${hash(parsed.providerID)}.json`) continue;
       try {
-        result.push({ providerID: parsed.providerID, apiKey: validateOpenCodeApiKey(parsed.apiKey, parsed.providerID) });
+        result.push(parseRecord(parsed, parsed.providerID));
       } catch {
         // A bad file for one provider is skipped without hiding other credentials.
       }
@@ -223,17 +235,29 @@ export function encodeStoredKey(providerID: string, value: unknown): string {
 }
 
 export async function storeOpenCodeApiKey(context: PluginContext, providerID: string, value: unknown): Promise<void> {
-  const content = encodeStoredKey(providerID, value);
-  const directory = await ensureAuthDirectory(context);
-  const target = storedKeyPath(context, providerID);
+  const local = encodeStoredKey(providerID, value);
+  const old = (await readRecord(context, providerID))?.ref;
+  const provider = destination(context, old);
+  const ref = provider ? await stageSecret(context, provider, "opencode-" + hash(providerID), value as string) : undefined;
   try {
-    const existing = await lstat(target);
-    if (!existing.isFile() || existing.isSymbolicLink()) {
-      inferenceError("provider_unavailable", "The OpenCode credential file must be a regular file, not a symlink.");
-    }
+    await writeRecord(context, providerID, ref ? JSON.stringify({ version: 2, providerID, ref }) : local);
   } catch (error) {
-    if (!isNotFound(error)) throw error;
+    if (ref) await removeSecret(context, ref).catch(() => {});
+    throw error;
   }
+  if (old) await removeSecret(context, old).catch(() => context.log("Previous OpenCode credential needs manual cleanup."));
+}
+
+export async function migrateSecrets(context: PluginContext) {
+  const local = (await listStoredKeyFiles(context)).filter(key => !key.ref);
+  if (local.length) destination(context, undefined, true);
+  for (const { providerID, apiKey } of local) await storeOpenCodeApiKey(context, providerID, apiKey);
+  return local.length;
+}
+
+async function writeRecord(context: PluginContext, providerID: string, content: string) {
+  const directory = authDirectory(context);
+  const target = storedKeyPath(context, providerID);
   const temporary = join(directory, `.${hash(providerID)}-${process.pid}-${Date.now()}.tmp`);
   const handle = await open(
     temporary,
@@ -246,7 +270,6 @@ export async function storeOpenCodeApiKey(context: PluginContext, providerID: st
     await handle.sync();
     await handle.close();
     await rename(temporary, target);
-    await chmod(target, 0o600);
   } catch (error) {
     await handle.close().catch(() => undefined);
     await unlink(temporary).catch(() => undefined);
@@ -256,18 +279,11 @@ export async function storeOpenCodeApiKey(context: PluginContext, providerID: st
 
 export async function removeOpenCodeApiKey(context: PluginContext, providerID: string): Promise<boolean> {
   if (!isOpenCodeProviderId(providerID)) inferenceError("invalid_request", "The OpenCode provider id is invalid.");
-  const path = storedKeyPath(context, providerID);
-  try {
-    const stat = await lstat(path);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      inferenceError("provider_unavailable", "The OpenCode credential file must be a regular file, not a symlink.");
-    }
-    await unlink(path);
-    return true;
-  } catch (error) {
-    if (isNotFound(error)) return false;
-    throw error;
-  }
+  const record = await readRecord(context, providerID);
+  if (!record) return false;
+  if (record.ref) await removeSecret(context, record.ref);
+  await unlink(storedKeyPath(context, providerID));
+  return true;
 }
 
 function secretProviders(context: PluginContext, selected?: string): string[] {
@@ -427,8 +443,11 @@ export async function resolveAuth(context: PluginContext, model?: string, disabl
     try { storedKeys = await listStoredKeyFiles(context); } catch { /* Configured credentials remain usable. */ }
     for (const stored of storedKeys) {
       if (disabled.has(stored.providerID) || configuredIDs.has(stored.providerID) || output[stored.providerID]) continue;
-      output[stored.providerID] = { apiKey: stored.apiKey };
-      fingerprintRows.push([stored.providerID, hash(stored.apiKey), null]);
+      try {
+        const apiKey = stored.ref ? validateOpenCodeApiKey(await readSecretValue(context, stored.ref), stored.providerID) : stored.apiKey;
+        output[stored.providerID] = { apiKey };
+        fingerprintRows.push([stored.providerID, hash(apiKey), null]);
+      } catch { /* One unavailable key must not hide other providers. */ }
     }
   }
 

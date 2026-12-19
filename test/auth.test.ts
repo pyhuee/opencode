@@ -1,3 +1,5 @@
+import { vault } from "./vault.js";
+import { migrateSecrets, removeOpenCodeApiKey } from "../src/auth.js";
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
@@ -191,4 +193,24 @@ describe("OpenCode credential resolution", () => {
     const failure = await resolveAuth(context).catch((error: unknown) => error);
     expect(failure).toMatchObject({ code: "invalid_request" });
   });
+});
+
+it("migrates local OpenCode keys, replaces by provider and removes the managed key on logout", async () => {
+  const context = await makeContext();
+  await storeOpenCodeApiKey(context, "openai", "old-fixture-key");
+  const store = vault();
+  Object.assign(context, { scopes: store.scopes });
+  expect(await migrateSecrets(context)).toBe(1);
+  expect(await migrateSecrets(context)).toBe(0);
+  const filename = createHash("sha256").update("openai").digest("hex") + ".json";
+  expect(await Bun.file(join(context.dataDir, "auth", filename)).text()).not.toContain("old-fixture-key");
+  expect((await resolveAuth(context, "openai/chat")).providers.openai.apiKey).toBe("old-fixture-key");
+  await storeOpenCodeApiKey(context, "openai", "new-fixture-key");
+  expect([...store.values.values()]).toEqual(["new-fixture-key"]);
+  store.providers.pop();
+  await expect(storeOpenCodeApiKey(context, "openai", "fallback")).rejects.toThrow();
+  store.providers.push("vault");
+  expect((await resolveAuth(context)).providers.openai.apiKey).toBe("new-fixture-key");
+  await removeOpenCodeApiKey(context, "openai");
+  expect(store.values.size).toBe(0);
 });

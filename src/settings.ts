@@ -80,7 +80,7 @@ async function settingsItems(context: PluginContext, values: Readonly<RuntimeSet
           kind: "display", id: `source.${id}`, label: "API key", type: "text", text: "Managed by startup configuration.",
         } : {
           ...live, id: keyPrefix + id, label: "API key", type: "secret", isSet: stored.has(id),
-          description: `Stores a plaintext key in the private OpenCode login directory. ${entry?.baseURL || Object.hasOwn(imported, id)
+          description: `Uses Windline secret storage when available, otherwise a private plaintext file. ${entry?.baseURL || Object.hasOwn(imported, id)
             ? "Verify the custom endpoint before saving." : "Clear to remove the stored login."}`,
         },
       ],

@@ -21,7 +21,7 @@ windline plugin opencode status cpa --json
 windline plugin opencode models
 ```
 
-Import copies the provider name, endpoint, model IDs and labels into `$WINDLINE_HOME/data/windline-opencode/config/opencode.json`. Reimport replaces that entry. A literal API key is stored separately in the plugin's plaintext credential store unless the provider is configured in Windline. Only import providers whose endpoints you trust. Host plugins, permission rules, OAuth accounts, and other providers stay outside Windline. Import accepts strict JSON and the `@ai-sdk/openai-compatible` adapter. Use Windline settings for environment and secret references.
+Import copies the provider name, endpoint, model IDs and labels into `$WINDLINE_HOME/data/windline-opencode/config/opencode.json`. Reimport replaces that entry. A literal API key is stored separately through the same storage as login unless the provider is configured in Windline. Only import providers whose endpoints you trust. Host plugins, permission rules, OAuth accounts, and other providers stay outside Windline. Import accepts strict JSON and the `@ai-sdk/openai-compatible` adapter. Use Windline settings for environment and secret references.
 
 The worker writes an isolated, mode-0600 OpenCode configuration for each invocation and removes its temporary home afterward. Discovery sees enabled providers. Inference receives only the selected provider's Windline credentials. The personal OpenCode config is never rewritten.
 
@@ -87,11 +87,11 @@ Open **Settings → OpenCode** with delegated `settings.providers.windline-openc
 - **Enable provider** controls model discovery, inference and compaction for that provider. Switching it off preserves the key and omits the provider's credentials from new jobs. Re-enable it to use the provider again.
 - **API key** replaces the provider's local login immediately. Clearing it removes the same credential as `logout`. Settings shows only whether a local key is set. Providers with `apiKey`, `apiKeyEnv` or `apiKeySecret` use the configured source and have no editable key field. Verify any custom endpoint in startup config or the imported profile before adding a key.
 
-Non-secret overrides persist across restarts in `data/windline-opencode/settings.json` (mode `0600` in a `0700` directory). Settings leaves `config.toml` unchanged. The API key field uses the same plaintext credential files as the CLI.
+Non-secret overrides persist across restarts in `data/windline-opencode/settings.json` (mode `0600` in a `0700` directory). Settings leaves `config.toml` unchanged. The API key field uses the same credential store as the CLI.
 
-The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not automatically read host OpenCode credentials. `secret@1` is used only for `apiKeySecret`.
+The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not automatically read host OpenCode credentials.
 
-The `login` command reads the key from hidden terminal input or stdin, never from an argument. It stores plaintext JSON in the plugin data directory's `auth/` folder. The folder uses mode `0700` and the key file `0600`; the stored key is not encrypted. A literal `apiKey` in `config.toml` is also plaintext. Use `apiKeyEnv` or `apiKeySecret` when you do not want the key in config.
+The `login` command reads the key from hidden terminal input or stdin, never from an argument. Login, import and Settings store a reference in the private `auth/` folder when possible. The local fallback is plaintext JSON in a mode 0600 file. A literal `apiKey` in `config.toml` is also plaintext. Use `apiKeyEnv` or `apiKeySecret` when you do not want the key in config.
 
 ## OpenCode provider commands and model selection
 
@@ -117,7 +117,20 @@ Windline's `fast` flag is accepted but does not select a paid tier or otherwise 
 {"providers":[{"provider":"openai","configured":true}]}
 ```
 
-`logout [provider-id] --json` removes only plugin-local keys. Without a provider ID, it removes all locally stored keys. Configured keys and secrets are not changed.
+`logout [provider-id] --json` removes the managed key and its reference. Without a provider ID, it removes all plugin-managed keys. Configured key sources stay unchanged.
+
+## Windline secret storage
+
+The plugin prefers `windline-localsecret`. Otherwise it uses the sole active `secret@1` provider. With no provider, new credentials use the existing local storage. A saved reference stays pinned to its provider. If access fails, restore the provider or its permissions and retry.
+
+Grant the Core user attached to `plugin:windline-opencode` the three permissions below. Set `user` to that user ID. If this principal has no user yet, create a dedicated one and attach it first.
+
+```sh
+windline permission grant "$user" secret.plugin.windline-opencode.read secret.plugin.windline-opencode.write secret.plugin.windline-opencode.delete
+windline plugin opencode migrate-secrets
+```
+
+Run the migration with the runtime stopped, then start it again. The command verifies each plugin-managed credential before removing its local value. It is safe to repeat. It leaves environment variables, explicit config and host logins alone.
 
 ## Agent CLI and permissions
 

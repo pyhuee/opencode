@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import type { ModelInfo, PluginContext, PluginRunInvocation } from "@windline/sdk";
 import {
   hasCredentialSource,
+  migrateSecrets,
   isOpenCodeProviderId,
   openCodeAuthInternals,
   removeOpenCodeApiKey,
@@ -11,6 +12,7 @@ import {
 } from "./auth.js";
 
 const USAGE = `Usage
+  windline plugin opencode migrate-secrets
   windline plugin opencode import <provider-id> <opencode.json>
   windline plugin opencode login <provider-id>
   windline plugin opencode logout [provider-id] [--json]
@@ -192,6 +194,16 @@ export async function runCli(
     return 0;
   }
 
+  if (command === "migrate-secrets") {
+    if (rest.length) return 2;
+    try {
+      console.log("Migrated credentials:", await migrateSecrets(context));
+      return 0;
+    } catch {
+      console.error("Could not migrate OpenCode keys. Check secret provider access and retry.");
+      return 1;
+    }
+  }
   if (command === "import") {
     if (rest.length !== 2) return 2;
     try {
@@ -221,7 +233,7 @@ export async function runCli(
         return 1;
       }
       await storeOpenCodeApiKey(context, providerID, key);
-      console.log(`Stored an API key for ${cleanText(providerID)} in the private plugin data directory.`);
+      console.log(`Stored an API key for ${cleanText(providerID)}.`);
       return 0;
     } catch (error) {
       if (error instanceof Error && error.message === "cancelled") console.error("OpenCode login was cancelled.");
@@ -230,7 +242,7 @@ export async function runCli(
       } else if (error instanceof Error && error.message === "invalid_input") {
         console.error("The API key input is invalid.");
       } else {
-        console.error("Could not store the OpenCode API key in the private plugin data directory.");
+        console.error("Could not store the OpenCode API key.");
       }
       return 1;
     } finally {
@@ -276,7 +288,7 @@ export async function runCli(
       }
       return 0;
     } catch {
-      console.error("Could not remove the OpenCode API key from the private plugin data directory.");
+      console.error("Could not remove the OpenCode API key.");
       return 1;
     }
   }
