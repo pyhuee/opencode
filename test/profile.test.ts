@@ -1,6 +1,6 @@
 import { createLocalOpenAIApi, requestToolNames } from "./fixtures/openai-api.js";
 import { expect, it } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { PluginContext } from "@windline/sdk";
@@ -10,7 +10,19 @@ import { runIsolated } from "../src/process.js";
 
 it("imports a private provider without copying host permissions, plugins or unrelated credentials", async () => {
   const dataDir = await mkdtemp(join(tmpdir(), "windline-acp-"));
-  const ctx = { dataDir, config: {} } as PluginContext;
+  const config: Record<string, unknown> = {};
+  const ctx = {
+    name: "windline-opencode",
+    dataDir,
+    config: {
+      get: () => config,
+      async describe() { return { revision: 0 }; },
+      async patch(_token: string, _plugin: string, _revision: number, patch: Record<string, unknown>) {
+        Object.assign(config, patch);
+        return { revision: 1 };
+      },
+    },
+  } as unknown as PluginContext;
   const path = join(dataDir, "host.json");
   const entry = {
     npm: "@ai-sdk/openai-compatible",
@@ -24,12 +36,11 @@ it("imports a private provider without copying host permissions, plugins or unre
   });
   try {
     await writeFile(path, source);
-    await importProvider(ctx, path, "custom");
+    await importProvider(ctx, path, "custom", "profile-token");
     expect(await readFile(path, "utf8")).toBe(source);
-    const config = join(dataDir, "config", "opencode.json");
-    expect((await stat(config)).mode & 0o777).toBe(0o600);
-    const saved = await readFile(config, "utf8");
+    const saved = JSON.stringify(config.importedProviders);
     expect(saved).not.toMatch(/fixture-secret|permission|plugin|other/);
+    expect(config.importedProviders).toMatchObject({ custom: { name: "custom", options: { baseURL: "http://127.0.0.1:1234/v1" } } });
     const auth = await resolveAuth(ctx);
     expect(auth.providers.custom?.apiKey).toBe("fixture-secret");
     const free = await resolveAuth(ctx, "opencode/big-pickle");
@@ -45,8 +56,8 @@ it("imports a private provider without copying host permissions, plugins or unre
         result.models.find((m) => m.id === "opencode/deepseek-v4.1-flash-free")?.efforts,
     ).toContain("high");
     await writeFile(path, JSON.stringify({ provider: { custom: { ...entry, npm: "untrusted" } } }));
-    await expect(importProvider(ctx, path, "custom")).rejects.toThrow();
-    expect(await readFile(config, "utf8")).toBe(saved);
+    await expect(importProvider(ctx, path, "custom", "profile-token")).rejects.toThrow();
+    expect(JSON.stringify(config.importedProviders)).toBe(saved);
   } finally {
     await rm(dataDir, { recursive: true, force: true });
   }

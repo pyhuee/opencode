@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { startCore } from "@windline/core";
-import type { InferenceStreamEvent } from "@windline/sdk";
+import { configPermissions, type InferenceStreamEvent } from "@windline/sdk";
 import { createLocalOpenAIApi, requestToolNames, requestToolOutputs } from "./fixtures/openai-api.js";
 import {
   createWindlineHome,
@@ -10,7 +10,7 @@ import {
   providerName,
   type WindlineHome,
 } from "./support/harness.js";
-import { callProbeScope, clearProbeEvents, probeEvents } from "./support/probe-state.js";
+import { callProbeScope, clearProbeEvents, describeProbeConfig, patchProbeConfig, probeEvents } from "./support/probe-state.js";
 
 const homes: WindlineHome[] = [];
 const apis: Array<Awaited<ReturnType<typeof createLocalOpenAIApi>>> = [];
@@ -44,6 +44,52 @@ function oneShot(text: string) {
 }
 
 describe("windline-opencode through Core scopes", () => {
+  it("applies committed config edits to later runs without returning credentials", async () => {
+    const { api, core } = await start();
+    try {
+      const probeUser = core.permissions.resolvePrincipal("plugin:integration-probe");
+      if (!probeUser) throw new Error("Integration probe has no permission principal.");
+      for (const user of [probeUser, "root"]) {
+        core.permissions.grantUserPermission(user, configPermissions.read(providerName));
+        core.permissions.grantUserPermission(user, configPermissions.write(providerName));
+      }
+
+      const token = core.getRootCliToken();
+      const initial = await describeProbeConfig(token, providerName);
+      expect(JSON.stringify(initial)).not.toContain("windline-offline-fixture-key");
+      expect(Object.keys(initial.schema.properties ?? {})).not.toContain("providers");
+
+      const paused = await patchProbeConfig(token, providerName, initial.revision, {
+        acceptInferenceRuns: false,
+        importedProviders: {
+          custom: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Custom fixture",
+            options: { baseURL: "https://api.example.test/v1" },
+            models: { "custom-model": { name: "Custom Model" } },
+          },
+        },
+      });
+      expect(paused.values.acceptInferenceRuns).toBe(false);
+      expect(paused.values.importedProviders).toMatchObject({ custom: { name: "Custom fixture" } });
+      expect(JSON.stringify(paused)).not.toContain("windline-offline-fixture-key");
+      const rejected = await callProbeScope("inference@1", providerName, "run", oneShot("Config gate fixture.")) as {
+        reason: string;
+        error?: { code?: string };
+      };
+      expect(rejected).toMatchObject({ reason: "error", error: { code: "provider_unavailable" } });
+      expect(api.requests).toHaveLength(0);
+
+      const resumed = await patchProbeConfig(token, providerName, paused.revision, { acceptInferenceRuns: true });
+      expect(resumed.values.acceptInferenceRuns).toBe(true);
+      const result = await callProbeScope("inference@1", providerName, "run", oneShot("Config reload fixture.")) as Record<string, unknown>;
+      expect(result).toMatchObject({ reason: "stop", text: "OFFLINE_SCOPE_REPLY_64d7" });
+      expect(api.requests).toHaveLength(1);
+    } finally {
+      await core.stop();
+    }
+  }, 90_000);
+
   it("loads as an inference provider and keeps RunStart events metadata-only", async () => {
     const { api, home, core } = await start();
     try {

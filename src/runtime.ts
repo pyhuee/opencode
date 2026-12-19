@@ -21,7 +21,6 @@ import type {
 import { resolveAuth } from "./auth.js";
 import { OpenCodeError, toInferenceError } from "./errors.js";
 import { runIsolated, terminateAllChildren } from "./process.js";
-import { disabledProviderIds, type RuntimeSettingsStore } from "./settings-store.js";
 import { nativeToolIds, type Job, type NativeTool, type Reply } from "./protocol.js";
 import { withSession, type PreparedSession } from "./session.js";
 import { compileSchema, readToolSpecs, validateCompactRequest, validateRequest, validateRunResult, validateToolResult } from "./validation.js";
@@ -31,10 +30,22 @@ export const PROVIDER = "windline-opencode";
 const EDITABLE_FIELDS = ["/model", "/effort", "/fast", "/maxOutputTokens"] as const;
 
 type RuntimeConfig = {
+  acceptInferenceRuns?: boolean;
   allowNativeTools?: boolean;
   disabledTools?: string[];
+  disabledProviders?: string[];
+  disableOpenCodeTools?: boolean;
+  disabledRuntimeTools?: string[];
   handoffTokenCap?: number;
   sessionCacheTtlDays?: number;
+};
+
+type RuntimePolicy = {
+  acceptInferenceRuns: boolean;
+  disabledProviders: Set<string>;
+  disableOpenCodeTools: boolean;
+  disabledTools: string[];
+  session: { handoffTokenCap?: number; sessionCacheTtlDays?: number };
 };
 
 function safeCallback(callback: InferenceRunOptions["onEvent"], event: InferenceStreamEvent): void {
@@ -78,13 +89,38 @@ function permissionError(permission: string): OpenCodeError {
   return new OpenCodeError("permission_denied", `Permission denied: ${permission}.`);
 }
 
-function configFrom(context: PluginContext): RuntimeConfig {
-  const config = context.config as RuntimeConfig;
+function configValuesFrom(value: unknown): RuntimeConfig {
+  const config = (typeof value === "object" && value !== null && !Array.isArray(value) ? value : {}) as RuntimeConfig;
   return {
+    acceptInferenceRuns: config.acceptInferenceRuns,
     allowNativeTools: config.allowNativeTools,
     disabledTools: config.disabledTools,
+    disabledProviders: config.disabledProviders,
+    disableOpenCodeTools: config.disableOpenCodeTools,
+    disabledRuntimeTools: config.disabledRuntimeTools,
     ...(config.handoffTokenCap === undefined ? {} : { handoffTokenCap: config.handoffTokenCap }),
     ...(config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: config.sessionCacheTtlDays }),
+  };
+}
+
+function configFrom(context: PluginContext): RuntimeConfig {
+  return configValuesFrom(context.config.get());
+}
+
+function policyFrom(config: RuntimeConfig): RuntimePolicy {
+  const operatorDisabled = Array.isArray(config.disabledTools) ? config.disabledTools.filter((id) => typeof id === "string") : [];
+  const runtimeDisabled = Array.isArray(config.disabledRuntimeTools)
+    ? config.disabledRuntimeTools.filter((id) => nativeToolIds.includes(id))
+    : [];
+  return {
+    acceptInferenceRuns: config.acceptInferenceRuns !== false,
+    disabledProviders: new Set(Array.isArray(config.disabledProviders) ? config.disabledProviders.filter((id) => typeof id === "string") : []),
+    disableOpenCodeTools: config.disableOpenCodeTools === true,
+    disabledTools: [...new Set([...operatorDisabled, ...runtimeDisabled])],
+    session: {
+      ...(config.handoffTokenCap === undefined ? {} : { handoffTokenCap: config.handoffTokenCap }),
+      ...(config.sessionCacheTtlDays === undefined ? {} : { sessionCacheTtlDays: config.sessionCacheTtlDays }),
+    },
   };
 }
 
@@ -142,33 +178,20 @@ function validToolFailure(code: ToolResult["errorCode"], message: string, cancel
 
 export class OpenCodeRuntime {
   private context?: PluginContext;
-  private config: RuntimeConfig = {};
   private closed = false;
   private nativeRegistry?: Promise<NativeTool[]>;
   private readonly activeControllers = new Set<AbortController>();
   private readonly parentAbortHandlers = new Map<AbortController, () => void>();
 
-  constructor(private readonly store?: RuntimeSettingsStore) {}
-
   async open(context: PluginContext): Promise<void> {
     this.context = context;
-    this.config = structuredClone(configFrom(context));
     this.nativeRegistry = undefined;
     this.closed = false;
   }
 
-  private currentSettings() {
-    const values = this.store?.current() ?? {};
-    const tools = nativeToolIds.filter((name) => values[`tool.${name}`] === false);
-    return {
-      disabledProviders: disabledProviderIds(values),
-      disableOpenCodeTools: values.disableOpenCodeTools ?? false,
-      disabledTools: [...new Set([...(this.config.disabledTools ?? []), ...tools])],
-      session: {
-        handoffTokenCap: values.handoffTokenCap ?? this.config.handoffTokenCap,
-        sessionCacheTtlDays: values.sessionCacheTtlDays ?? this.config.sessionCacheTtlDays,
-      },
-    };
+  private currentConfig(): RuntimeConfig {
+    this.requireReady();
+    return configFrom(this.context!);
   }
 
   async close(): Promise<void> {
@@ -203,8 +226,10 @@ export class OpenCodeRuntime {
     this.requireReady();
     const controller = this.makeController();
     try {
-      const { disabledProviders } = this.currentSettings();
-      const auth = await waitForAbort(resolveAuth(this.context!, undefined, disabledProviders), controller.signal);
+      const fullConfig = this.context!.config.get();
+      const config = configValuesFrom(fullConfig);
+      const { disabledProviders } = policyFrom(config);
+      const auth = await waitForAbort(resolveAuth(this.context!, undefined, disabledProviders, fullConfig), controller.signal);
       const reply = await runIsolated({ kind: "models", auth }, {
         dataDir: this.context!.dataDir,
         signal: controller.signal,
@@ -233,21 +258,22 @@ export class OpenCodeRuntime {
     }
   }
 
-  private async enabledNativeTools(settings = this.currentSettings()): Promise<NativeTool[]> {
-    if (settings.disableOpenCodeTools || this.config.allowNativeTools !== true) return [];
+  private async enabledNativeTools(policy: RuntimePolicy, config: RuntimeConfig): Promise<NativeTool[]> {
+    if (policy.disableOpenCodeTools || config.allowNativeTools !== true) return [];
     this.nativeRegistry ??= this.discoverNativeTools().catch((error) => {
       this.nativeRegistry = undefined;
       throw error;
     });
     const tools = await this.nativeRegistry;
-    return tools.filter(({ name }) => !settings.disabledTools.includes(name));
+    return tools.filter(({ name }) => !policy.disabledTools.includes(name));
   }
 
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
     try {
       this.requireReady();
       this.requirePermission(call, inferencePermissions.modelsRead);
-      const enabled = await this.enabledNativeTools();
+      const config = this.currentConfig();
+      const enabled = await this.enabledNativeTools(policyFrom(config), config);
       return {
         provider: PROVIDER,
         label: "OpenCode",
@@ -316,7 +342,10 @@ export class OpenCodeRuntime {
       this.requirePermission(call, inferencePermissions.run, original.delegation);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER), original.delegation);
       if (original.allowNativeTools === true) this.requirePermission(call, inferencePermissions.nativeToolsUse, original.delegation);
-      if (this.store?.current().enabled === false) throw new OpenCodeError("provider_unavailable", "New OpenCode inference runs are disabled in provider settings.");
+      const fullConfig = this.context!.config.get();
+      const config = configValuesFrom(fullConfig);
+      const policy = policyFrom(config);
+      if (!policy.acceptInferenceRuns) throw new OpenCodeError("provider_unavailable", "New OpenCode inference runs are disabled in configuration.");
       if (options.signal?.aborted) return finish({ reason: "cancelled", text: "" });
       controller = this.makeController(options.signal);
       const compiledTools = new Map(toolSpecs.map((spec) => [spec.name, compileSchema(spec.inputSchema)]));
@@ -350,7 +379,7 @@ export class OpenCodeRuntime {
         try {
           validateRequest(effective, options, toolSpecs);
           validateModelId(effective.model);
-          result = await this.executeRun(effective, eventOptions, toolSpecs, compiledTools, outputValidator, controller!.signal, pendingToolCalls);
+          result = await this.executeRun(effective, eventOptions, toolSpecs, compiledTools, outputValidator, controller!.signal, pendingToolCalls, policy, config, fullConfig);
         } catch (error) {
           result = errorResult(error, controller!.signal.aborted);
         }
@@ -405,12 +434,14 @@ export class OpenCodeRuntime {
     outputValidator: ((value: unknown) => boolean) | undefined,
     signal: AbortSignal,
     pendingToolCalls: Set<Promise<void>>,
+    policy: RuntimePolicy,
+    config: RuntimeConfig,
+    fullConfig: Readonly<Record<string, unknown>>,
   ): Promise<InferenceRunResult> {
-    const settings = this.currentSettings();
-    const auth = await waitForAbort(resolveAuth(this.context!, req.model, settings.disabledProviders), signal);
+    const auth = await waitForAbort(resolveAuth(this.context!, req.model, policy.disabledProviders, fullConfig), signal);
     if (signal.aborted) return { reason: "cancelled", text: "" };
-    const { disableOpenCodeTools, disabledTools } = settings;
-    const nativeTools = req.allowNativeTools && options.requestApproval ? await waitForAbort(this.enabledNativeTools(settings), signal) : [];
+    const { disableOpenCodeTools, disabledTools } = policy;
+    const nativeTools = req.allowNativeTools && options.requestApproval ? await waitForAbort(this.enabledNativeTools(policy, config), signal) : [];
     const enabled = nativeTools.map((tool) => tool.name);
     const sessionOptions: InferenceRunOptions = options.tools
       ? { ...options, signal, tools: { list: () => toolSpecs as InferenceToolSpec[], call: options.tools.call.bind(options.tools) } }
@@ -428,7 +459,7 @@ export class OpenCodeRuntime {
         req,
         opts: sessionOptions,
         authKey: auth.fingerprint,
-        config: settings.session,
+        config: policy.session,
         nativeTools: enabled,
         getContextWindow: async () => {
           const reply = await waitForAbort(runIsolated({ kind: "models", auth }, {
@@ -634,19 +665,21 @@ export class OpenCodeRuntime {
       this.requirePermission(call, inferencePermissions.run);
       this.requirePermission(call, inferencePermissions.providerRun(PROVIDER));
       controller = this.makeController(options.signal);
-      const settings = this.currentSettings();
-      const auth = await waitForAbort(resolveAuth(this.context!, req.model, settings.disabledProviders), controller.signal);
+      const fullConfig = this.context!.config.get();
+      const config = configValuesFrom(fullConfig);
+      const policy = policyFrom(config);
+      const auth = await waitForAbort(resolveAuth(this.context!, req.model, policy.disabledProviders, fullConfig), controller.signal);
       const result = await waitForAbort(withSession({
         dataDir: this.context!.dataDir,
         req,
         opts: { signal: controller.signal },
         authKey: auth.fingerprint,
-        config: settings.session,
-        nativeTools: (await waitForAbort(this.enabledNativeTools(settings), controller.signal)).map((tool) => tool.name),
+        config: policy.session,
+        nativeTools: (await waitForAbort(this.enabledNativeTools(policy, config), controller.signal)).map((tool) => tool.name),
       }, async (session) => {
         if (!session.resume) return { status: "unavailable" } as const;
         try {
-          const reply = await runIsolated({ kind: "compact", auth, disableOpenCodeTools: settings.disableOpenCodeTools, disabledTools: settings.disabledTools, model: req.model, resume: session.resume }, {
+          const reply = await runIsolated({ kind: "compact", auth, disableOpenCodeTools: policy.disableOpenCodeTools, disabledTools: policy.disabledTools, model: req.model, resume: session.resume }, {
             dataDir: this.context!.dataDir,
             dbPath: session.dbPath,
             workspaceDir: req.workspaceDir,

@@ -24,7 +24,7 @@ async function makeContext(config: Record<string, unknown> = {}, options: {
     name: "windline-opencode",
     dataDir,
     missingWantedScopes: [],
-    config,
+    config: { get: () => config },
     scopes: {
       providers(ref: string) { return ref === "secret@1" ? options.secretProviders ?? [] : []; },
       async call(_ref: string, _provider: string, method: string, input: { id?: string }) {

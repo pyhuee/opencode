@@ -1,15 +1,11 @@
 import {
-  SETTINGS_EDITABLE_FIELDS,
-  SETTINGS_EVENT_SCHEMAS,
   type InferenceScopeProvider,
   type PluginContext,
   type PluginRunInvocation,
-  type SettingsScopeProvider,
 } from "@windline/sdk";
 import { runCli } from "./cli.js";
+import { createConfigExtension } from "./config.js";
 import { OpenCodeRuntime, PROVIDER } from "./runtime.js";
-import { openSettings } from "./settings.js";
-import { RuntimeSettingsStore } from "./settings-store.js";
 
 const inferenceEditableFields = {
   "inference@1:RunStart": ["/model", "/effort", "/fast", "/maxOutputTokens"],
@@ -67,13 +63,13 @@ const inferenceEventSchemas = {
   },
 } as const;
 
-const editableFields = { ...SETTINGS_EDITABLE_FIELDS, ...inferenceEditableFields } as const;
-const eventSchemas = { ...SETTINGS_EVENT_SCHEMAS, ...inferenceEventSchemas } as const;
+const editableFields = { ...inferenceEditableFields } as const;
+const eventSchemas = { ...inferenceEventSchemas } as const;
 
 const methodNames = ["getCapabilities", "listModels", "run", "compact"] as const satisfies ReadonlyArray<keyof InferenceScopeProvider>;
-const settingsMethodNames = ["open", "refresh", "change", "save", "discard", "action", "close"] as const satisfies ReadonlyArray<keyof SettingsScopeProvider>;
 let runtime: OpenCodeRuntime | undefined;
-let settings: ReturnType<typeof openSettings> | undefined;
+let activeContext: PluginContext | undefined;
+const configuration = createConfigExtension(() => activeContext);
 
 const inferenceScope = new Proxy(Object.create(null) as InferenceScopeProvider, {
   ownKeys: () => [...methodNames],
@@ -91,38 +87,21 @@ const inferenceScope = new Proxy(Object.create(null) as InferenceScopeProvider, 
   },
 });
 
-const settingsScope = new Proxy(Object.create(null) as SettingsScopeProvider, {
-  ownKeys: () => [...settingsMethodNames],
-  getOwnPropertyDescriptor(_target, property) {
-    if (typeof property !== "string" || !settingsMethodNames.includes(property as typeof settingsMethodNames[number])) return undefined;
-    return {
-      configurable: true,
-      enumerable: true,
-      value: (...args: unknown[]) => {
-        if (!settings) throw new Error("windline-opencode settings have not finished initializing.");
-        const implementation = settings.scope[property as keyof SettingsScopeProvider] as (...values: unknown[]) => unknown;
-        return implementation(...args);
-      },
-    };
-  },
-});
-
 export default {
-  scopes: { "inference@1": inferenceScope, "settings@1": settingsScope },
+  config: configuration,
+  scopes: { "inference@1": inferenceScope },
   editableFields,
   eventSchemas,
   async init(context: PluginContext): Promise<void> {
-    const store = await RuntimeSettingsStore.open(context.dataDir);
-    const opened = new OpenCodeRuntime(store);
+    activeContext = context;
+    const opened = new OpenCodeRuntime();
     await opened.open(context);
     runtime = opened;
-    settings = openSettings(context, store);
   },
   async unload(): Promise<void> {
-    await settings?.dispose();
-    settings = undefined;
     await runtime?.close();
     runtime = undefined;
+    activeContext = undefined;
   },
   async run(invocation: PluginRunInvocation): Promise<number> {
     const current = runtime;

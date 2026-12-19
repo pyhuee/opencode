@@ -1,5 +1,5 @@
 import { destination, isLink, readSecretValue, removeSecret, stageSecret, type SecretLink } from "./secrets.js";
-import { providers } from "./profile.js";
+import { importedProviders } from "./profile.js";
 import { createHash } from "node:crypto";
 import { constants as FS_CONSTANTS } from "node:fs";
 import { chmod, lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
@@ -226,6 +226,47 @@ async function listStoredKeyFiles(context: PluginContext): Promise<StoredKey[]> 
   return result;
 }
 
+async function listStoredKeyProviderIds(context: PluginContext): Promise<string[]> {
+  const directory = authDirectory(context);
+  let directoryStat;
+  try {
+    directoryStat = await lstat(directory);
+  } catch (error) {
+    if (isNotFound(error)) return [];
+    throw error;
+  }
+  if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink() || (directoryStat.mode & 0o077) !== 0) return [];
+  const filenames = await readdir(directory).catch((error: unknown) => {
+    if (isNotFound(error)) return [];
+    throw error;
+  });
+  const result: string[] = [];
+  for (const filename of filenames) {
+    if (!/^[a-f0-9]{64}\.json$/.test(filename)) continue;
+    const path = join(directory, filename);
+    try {
+      const stat = await lstat(path);
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 16_384 || (stat.mode & 0o077) !== 0) continue;
+      const handle = await open(path, FS_CONSTANTS.O_RDONLY | (FS_CONSTANTS.O_NOFOLLOW ?? 0));
+      let parsed: unknown;
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.size > 16_384 || (opened.mode & 0o077) !== 0) continue;
+        parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
+      } finally {
+        await handle.close();
+      }
+      if (!isRecord(parsed) || typeof parsed.providerID !== "string" || !isOpenCodeProviderId(parsed.providerID) ||
+          filename !== `${hash(parsed.providerID)}.json`) continue;
+      parseRecord(parsed, parsed.providerID);
+      result.push(parsed.providerID);
+    } catch {
+      // A malformed or unreadable credential stays hidden from configuration descriptions.
+    }
+  }
+  return result;
+}
+
 export function encodeStoredKey(providerID: string, value: unknown): string {
   if (!isOpenCodeProviderId(providerID)) inferenceError("invalid_request", "The OpenCode provider id is invalid.");
   const apiKey = validateOpenCodeApiKey(value, providerID);
@@ -399,10 +440,15 @@ async function resolveProvider(
 }
 
 /** Resolves configured and CLI-managed provider credentials without returning their source values in metadata. */
-export async function resolveAuth(context: PluginContext, model?: string, disabled: ReadonlySet<string> = new Set()): Promise<Auth> {
+export async function resolveAuth(
+  context: PluginContext,
+  model?: string,
+  disabled: ReadonlySet<string> = new Set(),
+  config: Readonly<Record<string, unknown>> = context.config.get(),
+): Promise<Auth> {
   const selected = selectedProvider(model);
-  if (selected && disabled.has(selected)) inferenceError("provider_unavailable", "This OpenCode provider is disabled in Settings.");
-  const configProviders = record(context.config.providers);
+  if (selected && disabled.has(selected)) inferenceError("provider_unavailable", "This OpenCode provider is disabled in configuration.");
+  const configProviders = record(record(config)?.providers) ?? {};
   const output: Auth["providers"] = Object.create(null) as Auth["providers"];
   const fingerprintRows: Array<[string, string, string | null]> = [];
   const configuredIDs = new Set<string>();
@@ -451,7 +497,7 @@ export async function resolveAuth(context: PluginContext, model?: string, disabl
     }
   }
 
-  const imported = await providers(context.dataDir);
+  const imported = importedProviders(config);
   const definitions = Object.fromEntries(Object.entries(imported).filter(([id]) => !disabled.has(id) && (!selected || id === selected)));
   fingerprintRows.sort(([a], [b]) => a.localeCompare(b));
   return {
@@ -463,6 +509,7 @@ export async function resolveAuth(context: PluginContext, model?: string, disabl
 
 export const openCodeAuthInternals = Object.freeze({
   listStoredKeyFiles,
+  listStoredKeyProviderIds,
   secretProviders,
   secretScope: SECRET_SCOPE,
 });

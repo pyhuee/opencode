@@ -4,35 +4,126 @@
   "displayName": "OpenCode",
   "icon": { "path": "src/icon.svg", "monochrome": true },
   "entry": "src/index.ts",
-  "provides": ["inference@1", "settings@1"],
+  "provides": ["inference@1"],
   "permissions": [
     "secret.plugin.windline-opencode.read",
     "secret.plugin.windline-opencode.write",
     "secret.plugin.windline-opencode.delete",
-    "settings.providers.windline-opencode.read",
-    "settings.providers.windline-opencode.write"
+    "config.plugins.windline-opencode.read",
+    "config.plugins.windline-opencode.write",
+    "config.plugins.windline-opencode.action.*"
   ],
   "want": ["secret@1"],
   "config": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "OpenCode",
+    "description": "Runtime policy and preferences for the OpenCode inference provider.",
     "type": "object",
     "properties": {
+      "acceptInferenceRuns": {
+        "type": "boolean",
+        "title": "Accept new inference runs",
+        "description": "When false, reject new inference runs while model discovery and active runs continue.",
+        "default": true,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime" }
+      },
       "allowNativeTools": { "type": "boolean" },
       "disabledTools": {
         "type": "array", "uniqueItems": true,
         "description": "OpenCode built-in tool IDs to exclude from ACP permission requests.",
         "items": { "type": "string", "minLength": 1, "pattern": "^[^\\s]+$" }
       },
-      "handoffTokenCap": { "type": "integer", "minimum": 1024, "maximum": 64000 },
-      "sessionCacheTtlDays": { "type": "integer", "minimum": 1, "maximum": 365 },
+      "disabledProviders": {
+        "type": "array",
+        "title": "Disabled providers",
+        "description": "Providers omitted from model discovery and unavailable to new runs and compaction.",
+        "default": [],
+        "uniqueItems": true,
+        "items": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+        "x-windline": { "editable": true, "live": true, "group": "Providers", "control": "multiselect", "options": "providers" }
+      },
+      "additionalProviderIds": {
+        "type": "string",
+        "title": "Additional provider IDs",
+        "description": "OpenCode provider IDs to include in provider management, one per line.",
+        "default": "",
+        "maxLength": 4096,
+        "x-windline": { "editable": true, "live": true, "group": "Providers", "control": "multiline" }
+      },
+      "importedProviders": {
+        "type": "object",
+        "title": "Imported provider profiles",
+        "description": "Model definitions imported from OpenCode. Profiles contain endpoint and model metadata, never credentials.",
+        "default": {},
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "npm": { "type": "string", "const": "@ai-sdk/openai-compatible" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 500 },
+            "options": {
+              "type": "object",
+              "properties": { "baseURL": { "type": "string", "minLength": 1 } },
+              "required": ["baseURL"],
+              "additionalProperties": false
+            },
+            "models": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "minLength": 1, "maxLength": 500 } },
+                "required": ["name"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["npm", "name", "options", "models"],
+          "additionalProperties": false
+        },
+        "x-windline": { "editable": true, "live": true, "group": "Providers", "control": "json" }
+      },
+      "disableOpenCodeTools": {
+        "type": "boolean",
+        "title": "Disable OpenCode tools",
+        "description": "Hide OpenCode built-in tools from new requests. Windline tools remain available.",
+        "default": false,
+        "x-windline": { "editable": true, "live": true, "group": "Built-in tools" }
+      },
+      "disabledRuntimeTools": {
+        "type": "array",
+        "title": "Additional disabled tools",
+        "description": "Additional OpenCode built-in tool IDs to hide. Startup restrictions cannot be relaxed here.",
+        "default": [],
+        "uniqueItems": true,
+        "items": { "type": "string", "enum": ["read", "glob", "grep", "shell", "write", "edit", "patch", "webfetch", "websearch", "question"] },
+        "x-windline": { "editable": true, "live": true, "group": "Built-in tools", "control": "multiselect", "options": "nativeTools" }
+      },
+      "handoffTokenCap": {
+        "type": "integer",
+        "title": "Handoff history token cap",
+        "description": "Maximum history tokens included in new runs.",
+        "default": 16000,
+        "minimum": 1024,
+        "maximum": 64000,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "unit": "tokens" }
+      },
+      "sessionCacheTtlDays": {
+        "type": "integer",
+        "title": "Session cache lifetime",
+        "description": "How long an inactive OpenCode session stays eligible for reuse.",
+        "default": 30,
+        "minimum": 1,
+        "maximum": 365,
+        "x-windline": { "editable": true, "live": true, "group": "Runtime", "control": "duration", "unit": "days" }
+      },
       "providers": {
         "type": "object",
         "additionalProperties": {
           "type": "object",
           "properties": {
-            "apiKey": { "type": "string", "minLength": 1 },
-            "apiKeyEnv": { "type": "string", "minLength": 1 },
-            "apiKeySecret": { "type": "string", "minLength": 1 },
+            "apiKey": { "type": "string", "minLength": 1, "writeOnly": true },
+            "apiKeyEnv": { "type": "string", "minLength": 1, "writeOnly": true },
+            "apiKeySecret": { "type": "string", "minLength": 1, "writeOnly": true },
             "baseURL": { "type": "string", "minLength": 1 }
           },
           "additionalProperties": false

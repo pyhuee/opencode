@@ -6,7 +6,6 @@ import { join } from "node:path";
 import type { CallInfo, InferenceRunRequest, PluginContext } from "@windline/sdk";
 import type { Job, Reply } from "../src/protocol.js";
 import { OpenCodeError } from "../src/errors.js";
-import { RuntimeSettingsStore } from "../src/settings-store.js";
 import { OpenCodeRuntime, modelsFromReply, PROVIDER } from "../src/runtime.js";
 
 type WorkerMessage = (message: unknown) => void;
@@ -61,9 +60,10 @@ function fakeSpawn(handler: WorkerHandler): () => void {
 }
 
 function createContext(dataDir: string, allowed = true, allowNativeTools = false): PluginContext {
+  const config = { providers: {}, ...(allowNativeTools ? { allowNativeTools: true } : {}) };
   return {
     name: PROVIDER,
-    config: { providers: {}, ...(allowNativeTools ? { allowNativeTools: true } : {}) },
+    config: { get: () => config },
     dataDir,
     permissions: { check: () => ({ allowed }) },
     tokens: { verifyDelegation: () => ({}) },
@@ -447,10 +447,9 @@ it("logs failed inference once and keeps cancellation quiet when the logger thro
 
 it("applies provider and tool toggles to discovery, credentials and inference", async () => {
   const dataDir = await dataDirectory();
-  const store = await RuntimeSettingsStore.open(dataDir);
-  const runtime = new OpenCodeRuntime(store);
+  const runtime = new OpenCodeRuntime();
   const context = createContext(dataDir, true, true);
-  Object.assign(context.config, { providers: { opencode: { apiKey: "test-key" } }, disabledTools: ["shell"] });
+  Object.assign(context.config.get(), { providers: { opencode: { apiKey: "test-key" } }, disabledTools: ["shell"] });
   let discovered: string[] = [];
   let runJob: Extract<Job, { kind: "run" }> | undefined;
   const restore = fakeSpawn((job, emit) => {
@@ -469,12 +468,16 @@ it("applies provider and tool toggles to discovery, credentials and inference", 
   try {
     await runtime.open(context);
     const scope = runtime.scope();
-    await store.apply({ "provider.opencode": false, "tool.read": false });
+    Object.assign(context.config.get(), { acceptInferenceRuns: false });
+    expect((await scope.run(call, oneShotRequest())).error?.code).toBe("provider_unavailable");
+    expect(runJob).toBeUndefined();
+    Object.assign(context.config.get(), { acceptInferenceRuns: true });
+    Object.assign(context.config.get(), { disabledProviders: ["opencode"], disabledRuntimeTools: ["read"] });
     expect(await scope.listModels(call)).toEqual([]);
     expect(discovered).toEqual([]);
     expect((await scope.run(call, oneShotRequest())).error?.code).toBe("provider_unavailable");
     expect(runJob).toBeUndefined();
-    await store.apply({ "provider.opencode": true });
+    Object.assign(context.config.get(), { disabledProviders: [], disabledRuntimeTools: ["read"] });
     expect((await scope.listModels(call)).length).toBe(1);
     expect(discovered).toEqual(["opencode"]);
     expect((await scope.getCapabilities(call)).unmediatedNativeTools?.map((tool) => tool.name)).toEqual(["glob"]);

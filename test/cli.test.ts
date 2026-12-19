@@ -33,7 +33,7 @@ function context(dataDir: string): PluginContext {
     name: "windline-opencode",
     dataDir,
     missingWantedScopes: [],
-    config: { providers: {} },
+    config: { get: () => ({ providers: {} }) },
     scopes: {
       providers: () => [],
       async call() { throw new Error("secret@1 must not be required by the CLI"); },

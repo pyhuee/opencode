@@ -11,6 +11,8 @@ windline plugin ui setup <user-id> windline-opencode --settings
 windline plugin opencode models
 ```
 
+`--settings` grants configuration read and write access. To let an operator manage plugin API keys through advertised configuration actions, also grant `config.plugins.windline-opencode.action.*` to that operator with `windline permission grant <user-id> 'config.plugins.windline-opencode.action.*'`. Keep this permission limited to trusted credential managers.
+
 OpenCode free models can be selected without login. Upstream free usage limits still apply. A private profile can receive a different quota response from your personal OpenCode CLI.
 
 To import an OpenAI-compatible provider from a trusted OpenCode JSON file, replace `cpa` with its provider ID.
@@ -21,7 +23,7 @@ windline plugin opencode status cpa --json
 windline plugin opencode models
 ```
 
-Import copies the provider name, endpoint, model IDs and labels into `$WINDLINE_HOME/data/windline-opencode/config/opencode.json`. Reimport replaces that entry. A literal API key is stored separately through the same storage as login unless the provider is configured in Windline. Only import providers whose endpoints you trust. Host plugins, permission rules, OAuth accounts, and other providers stay outside Windline. Import accepts strict JSON and the `@ai-sdk/openai-compatible` adapter. Use Windline settings for environment and secret references.
+Import writes the provider name, endpoint, model IDs and labels to `importedProviders` in Core's `config.toml`. Reimport replaces that entry. A literal API key is stored separately through the same storage as login unless the provider has a configured credential source. Only import providers whose endpoints you trust. Host plugins, permission rules, OAuth accounts, and other providers stay outside Windline. Import accepts strict JSON and the `@ai-sdk/openai-compatible` adapter. Use Windline configuration for environment and secret references.
 
 The worker writes an isolated, mode-0600 OpenCode configuration for each invocation and removes its temporary home afterward. Discovery sees enabled providers. Inference receives only the selected provider's Windline credentials. The personal OpenCode config is never rewritten.
 
@@ -56,14 +58,19 @@ bun ../core/bin/windline.ts plugin list
 
 ## Provider configuration and credentials
 
-Plugin settings go under `[windline-opencode]` in `$WINDLINE_HOME/config.toml`. `handoffTokenCap` defaults to 16,000 tokens (range 1,024–64,000); `sessionCacheTtlDays` defaults to 30 days (range 1–365).
+OpenCode preferences live in `[windline-opencode]` in `$WINDLINE_HOME/config.toml`. Core owns this file and applies fields marked live after a config commit or reload. Defaults shown by the schema are hints; the plugin applies its own fallbacks when a key is absent.
 
 Credentials are configured per OpenCode provider ID. Use at most one key source per provider:
 
 ```toml
 [windline-opencode]
+acceptInferenceRuns = true
 handoffTokenCap = 16000
 sessionCacheTtlDays = 30
+disableOpenCodeTools = false
+disabledRuntimeTools = ["shell", "write", "edit"]
+disabledProviders = []
+additionalProviderIds = "openai\ncustom-provider"
 
 [windline-opencode.providers.openai]
 apiKeyEnv = "OPENAI_API_KEY"
@@ -76,22 +83,21 @@ apiKeyEnv = "OPENAI_API_KEY"
 
 `apiKeyEnv` names a variable in the process that starts Core. `apiKey` is stored literally in Windline config. `apiKeySecret` refers to a Windline secret as `secret:<id>` or `secret:<id>:<secret-provider>`. A configured `baseURL` must use HTTPS (or HTTP on loopback) and cannot contain credentials, a query, or a fragment. When set, the provider key is sent to that endpoint.
 
-## Runtime settings
+## Runtime configuration
 
-Open **Settings → OpenCode** with delegated `settings.providers.windline-opencode.read` and `settings.providers.windline-opencode.write` permissions. These shared controls affect every user of this plugin. Grant write access only to people trusted to manage provider credentials.
+These shared values affect every user of the provider. Grant `config.plugins.windline-opencode.read` and `config.plugins.windline-opencode.write` only to people trusted to manage shared provider behavior. The config interface exposes only fields marked editable in the manifest.
 
-- Save **Handoff history token cap** and **Session cache lifetime** to change the history budget and inactive session reuse period for subsequent requests. Clear either field to restore its startup value.
-- **Accept new inference runs** takes effect immediately. Disabling it lets active runs and model discovery continue.
-- **Built-in tools** lets you turn individual tools off or back on within the startup policy. The master switch hides all built-ins while preserving individual choices. The switches cannot grant native tool permissions or override `disabledTools`.
-- **Providers** lists OpenCode, configured and imported providers, local logins and disabled providers. Enter additional OpenCode IDs such as `openai` in **Additional provider IDs**, one per line, and save to show their controls. Adding an ID does not install a model or change its endpoint. Use the CLI import command for custom providers.
-- **Enable provider** controls model discovery, inference and compaction for that provider. Switching it off preserves the key and omits the provider's credentials from new jobs. Re-enable it to use the provider again.
-- **API key** replaces the provider's local login immediately. Clearing it removes the same credential as `logout`. Settings shows only whether a local key is set. Providers with `apiKey`, `apiKeyEnv` or `apiKeySecret` use the configured source and have no editable key field. Verify any custom endpoint in startup config or the imported profile before adding a key.
+- `handoffTokenCap` defaults to 16,000 tokens (range 1,024–64,000); `sessionCacheTtlDays` defaults to 30 days (range 1–365). Both apply to subsequent operations after commit.
+- `acceptInferenceRuns = false` rejects new inference runs. Model discovery and active runs continue.
+- `disableOpenCodeTools` hides all OpenCode built-ins. `disabledRuntimeTools` adds individual tool exclusions. These fields can only make the operator policy more restrictive; neither can grant native tool permission or override the startup `disabledTools` list. `allowNativeTools` and `disabledTools` are startup-only and are not exposed as editable fields.
+- `disabledProviders` omits selected provider IDs from model discovery and prevents new runs and compaction for them. `additionalProviderIds` lists extra OpenCode IDs, one per line, for provider management. Adding an ID does not install a model or change an endpoint. Use the CLI import command for custom providers; their endpoint and model definitions are stored in the editable `importedProviders` field.
+- Dynamic provider descriptions show whether a plugin-managed key is saved without returning key material. Providers with `apiKey`, `apiKeyEnv` or `apiKeySecret` in startup configuration have no key actions. The **Set API key** and **Remove API key** actions use transient input and require `config.plugins.windline-opencode.action.*` permission. A custom endpoint may receive the key, so verify it in startup config or the imported profile first.
 
-Non-secret overrides persist across restarts in `data/windline-opencode/settings.json` (mode `0600` in a `0700` directory). Settings leaves `config.toml` unchanged. The API key field uses the same credential store as the CLI.
+Core persists configuration edits in `config.toml`. Provider credentials set through actions or the CLI remain in the private `auth/` credential store; they are never returned by configuration reads or written to config values.
 
 The pinned free model, `opencode/deepseek-v4.1-flash-free`, needs no login. For a provider that requires a key, `login` is an alternative to configuring a key source. The plugin uses only the selected provider's configured key or its own stored key; it does not automatically read host OpenCode credentials.
 
-The `login` command reads the key from hidden terminal input or stdin, never from an argument. Login, import and Settings store a reference in the private `auth/` folder when possible. The local fallback is plaintext JSON in a mode 0600 file. A literal `apiKey` in `config.toml` is also plaintext. Use `apiKeyEnv` or `apiKeySecret` when you do not want the key in config.
+The `login` command reads the key from hidden terminal input or stdin, never from an argument. Login, import and configuration actions store a reference in the private `auth/` folder when possible. The local fallback is plaintext JSON in a mode 0600 file. A literal `apiKey` in `config.toml` is also plaintext. Use `apiKeyEnv` or `apiKeySecret` when you do not want the key in config.
 
 ## OpenCode provider commands and model selection
 
@@ -155,7 +161,7 @@ export WINDLINE_HOME="${WINDLINE_HOME:?Set WINDLINE_HOME to the intended home}" 
   bun ../core/bin/windline.ts permission check "$service" inference.providers.windline-opencode.run
 ```
 
-For native tools, review the provider settings and grant `inference.native_tools.use` separately with `bun ../core/bin/windline.ts permission grant "$service" inference.native_tools.use`.
+For native tools, review the provider configuration and grant `inference.native_tools.use` separately with `bun ../core/bin/windline.ts permission grant "$service" inference.native_tools.use`.
 
 List models, then create a project and session with the provider and exact model. A workspace path is metadata; it does not grant the model filesystem access. This example needs no workspace tools:
 
@@ -179,11 +185,11 @@ EOF
 
 ## Built-in tools
 
-**Disable OpenCode Tools** defaults to off in OpenCode settings. Turn it on to hide built-ins on subsequent requests. This leaves Windline tools available. Some free models returned HTTP 429 when built-ins were hidden in testing. Clearing the setting restores the default. The setting persists across restarts.
+`disableOpenCodeTools` defaults to false. Set it to true to hide built-ins on subsequent requests. This leaves Windline tools available. Some free models returned HTTP 429 when built-ins were hidden in testing. Clearing the config key restores the default.
 
 ACP reports reasoning levels for the currently selected model. Discovery checks each model in a temporary session so the UI can offer the supported levels. The adapter forwards thought chunks when OpenCode emits them.
 
-To enable OpenCode built-ins, grant `inference.native_tools.use` to both the session user and the Agent service user. Enable both settings below in the Windline home configuration. This example excludes shell access and file changes.
+To enable OpenCode built-ins, grant `inference.native_tools.use` to both the session user and the Agent service user. Enable both operator-only configuration values below. This example excludes shell access and file changes.
 
 ```toml
 [windline-agent]
@@ -193,6 +199,8 @@ allowUnmediatedNativeTools = true
 allowNativeTools = true
 disabledTools = ["shell", "write", "edit", "patch", "opencode_worktree_create", "opencode_worktree_remove"]
 ```
+
+`disabledRuntimeTools` can add more exclusions but cannot clear these startup restrictions.
 
 Windline uses an explicit list of mediated native tools (`read`, `glob`, `grep`, `shell`, `write`, `edit`, `patch`, `webfetch`, `websearch`, `question`). OpenCode may expose a subset for the model. Each enabled call requires a Windline permission decision. Denying a permission can interrupt the turn. Question forms use ACP elicitation. Windline tools are served separately over a per-job loopback MCP endpoint, with Code Mode disabled so each call reaches the Windline tool handler directly.
 

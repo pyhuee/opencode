@@ -1,4 +1,4 @@
-import type { PluginContext } from "@windline/sdk";
+import type { ConfigDescription, ConfigPatch, PluginContext } from "@windline/sdk";
 
 let pluginContext: PluginContext | undefined;
 const observed: Array<{ event: string; end: unknown }> = [];
@@ -15,6 +15,21 @@ export async function callProbeScope(
 ): Promise<unknown> {
   if (!pluginContext) throw new Error("The Core integration probe has not initialized.");
   return await pluginContext.scopes.call(ref, provider, method, ...args);
+}
+
+export async function describeProbeConfig(token: string, plugin: string): Promise<ConfigDescription> {
+  if (!pluginContext) throw new Error("The Core integration probe has not initialized.");
+  return await pluginContext.config.describe(token, plugin);
+}
+
+export async function patchProbeConfig(
+  token: string,
+  plugin: string,
+  revision: number,
+  patch: ConfigPatch,
+): Promise<ConfigDescription> {
+  if (!pluginContext) throw new Error("The Core integration probe has not initialized.");
+  return await pluginContext.config.patch(token, plugin, revision, patch);
 }
 
 export function recordProbeEvent(event: string, end: unknown): void {

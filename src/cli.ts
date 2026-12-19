@@ -22,7 +22,7 @@ const USAGE = `Usage
 
 type Output = { stdout: string[]; stderr: string[] };
 function configProviderIDs(context: PluginContext): string[] {
-  const configured = context.config.providers;
+  const configured = context.config.get().providers;
   if (typeof configured !== "object" || configured === null || Array.isArray(configured)) return [];
   return Object.keys(configured).filter(isOpenCodeProviderId);
 }
@@ -36,7 +36,7 @@ function cleanText(value: string): string {
 }
 
 function isConfiguredCredential(context: PluginContext, providerID: string): boolean {
-  const providers = context.config.providers;
+  const providers = context.config.get().providers;
   if (!isObject(providers)) return false;
   const provider = providers[providerID];
   if (!isObject(provider)) return false;
@@ -207,7 +207,7 @@ export async function runCli(
   if (command === "import") {
     if (rest.length !== 2) return 2;
     try {
-      await importProvider(context, rest[1]!, rest[0]!);
+      await importProvider(context, rest[1]!, rest[0]!, invocation.token);
       console.log("Imported OpenCode provider.");
       return 0;
     } catch {
