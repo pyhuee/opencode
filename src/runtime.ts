@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { INFERENCE_ERROR_CODES, inferencePermissions } from "@windline/sdk";
 import type {
   CallInfo,
@@ -21,13 +22,44 @@ import type {
 import { resolveAuth } from "./auth.js";
 import { OpenCodeError, toInferenceError } from "./errors.js";
 import { runIsolated, terminateAllChildren } from "./process.js";
-import { nativeToolIds, type Job, type NativeTool, type Reply } from "./protocol.js";
+import { nativeToolIds, type Auth, type Job, type NativeTool, type Reply } from "./protocol.js";
 import { withSession, type PreparedSession } from "./session.js";
-import { compileSchema, readToolSpecs, validateCompactRequest, validateRequest, validateRunResult, validateToolResult } from "./validation.js";
+import { compileSchema, readToolSpecs, validateCompactRequest, validateEditableFields, validateRequest, validateRunResult, validateToolResult } from "./validation.js";
 import { systemPromptFor } from "./handoff.js";
 
 export const PROVIDER = "windline-opencode";
 const EDITABLE_FIELDS = ["/model", "/effort", "/fast", "/maxOutputTokens"] as const;
+const MODEL_CACHE_TTL_MS = 5 * 60_000;
+const MODEL_CACHE_MAX_ENTRIES = 64;
+
+type ModelCacheEntry = {
+  models: ModelInfo[];
+  expiresAt: number;
+  providerTuples: Map<string, string>;
+};
+type InFlightModels = {
+  promise: Promise<ModelInfo[]>;
+  controller: AbortController;
+  waiters: number;
+};
+
+function providerAuthTuple(auth: Auth, providerId: string): string {
+  const creds = auth.providers[providerId];
+  const def = auth.definitions?.[providerId];
+  const keyHash = creds ? createHash("sha256").update(creds.apiKey, "utf8").digest("hex") : null;
+  return JSON.stringify([keyHash, creds?.baseURL ?? null, def ?? null]);
+}
+
+function buildProviderTuples(auth: Auth): Map<string, string> {
+  const tuples = new Map<string, string>();
+  for (const id of Object.keys(auth.providers)) tuples.set(id, providerAuthTuple(auth, id));
+  if (auth.definitions) {
+    for (const id of Object.keys(auth.definitions)) {
+      if (!tuples.has(id)) tuples.set(id, providerAuthTuple(auth, id));
+    }
+  }
+  return tuples;
+}
 
 type RuntimeConfig = {
   acceptInferenceRuns?: boolean;
@@ -180,12 +212,17 @@ export class OpenCodeRuntime {
   private context?: PluginContext;
   private closed = false;
   private nativeRegistry?: Promise<NativeTool[]>;
+  private readonly modelCache = new Map<string, ModelCacheEntry>();
+  private readonly inFlightModels = new Map<string, InFlightModels>();
   private readonly activeControllers = new Set<AbortController>();
   private readonly parentAbortHandlers = new Map<AbortController, () => void>();
 
   async open(context: PluginContext): Promise<void> {
     this.context = context;
     this.nativeRegistry = undefined;
+    this.modelCache.clear();
+    for (const entry of this.inFlightModels.values()) entry.controller.abort();
+    this.inFlightModels.clear();
     this.closed = false;
   }
 
@@ -197,6 +234,9 @@ export class OpenCodeRuntime {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.modelCache.clear();
+    for (const entry of this.inFlightModels.values()) entry.controller.abort();
+    this.inFlightModels.clear();
     for (const controller of this.activeControllers) controller.abort();
     await terminateAllChildren();
   }
@@ -222,6 +262,113 @@ export class OpenCodeRuntime {
     return this.discoverModels();
   }
 
+  private getCachedModels(fingerprint: string): ModelInfo[] | undefined {
+    const entry = this.modelCache.get(fingerprint);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.modelCache.delete(fingerprint);
+      return undefined;
+    }
+    this.modelCache.delete(fingerprint);
+    this.modelCache.set(fingerprint, entry);
+    return entry.models;
+  }
+
+  private findContextWindowInCache(auth: Auth, modelId: string): { hit: boolean; contextWindow?: number } {
+    const exact = this.getCachedModels(auth.fingerprint);
+    if (exact) {
+      return {
+        hit: true,
+        contextWindow: exact.find((model) => modelWithoutVariant(model.id) === modelId)?.contextWindow,
+      };
+    }
+    const slash = modelId.indexOf("/");
+    if (slash <= 0) return { hit: false };
+    const providerId = modelId.slice(0, slash);
+    const hasProvider = Object.hasOwn(auth.providers, providerId) || Boolean(auth.definitions && Object.hasOwn(auth.definitions, providerId));
+    if (!hasProvider) return { hit: false };
+    const targetTuple = providerAuthTuple(auth, providerId);
+    const now = Date.now();
+    for (const [key, entry] of this.modelCache) {
+      if (entry.expiresAt <= now) {
+        this.modelCache.delete(key);
+        continue;
+      }
+      if (entry.providerTuples.get(providerId) === targetTuple) {
+        return {
+          hit: true,
+          contextWindow: entry.models.find((model) => modelWithoutVariant(model.id) === modelId)?.contextWindow,
+        };
+      }
+    }
+    return { hit: false };
+  }
+
+  private async loadModels(auth: Auth, signal: AbortSignal): Promise<ModelInfo[]> {
+    const cached = this.getCachedModels(auth.fingerprint);
+    if (cached) return cached;
+    if (signal.aborted) throw new OpenCodeError("cancelled", "The OpenCode request was cancelled.");
+
+    let entry = this.inFlightModels.get(auth.fingerprint);
+    if (!entry) {
+      const fetchController = new AbortController();
+      const fetchPromise = runIsolated({ kind: "models", auth }, {
+        dataDir: this.context!.dataDir,
+        signal: fetchController.signal,
+        onMessage: () => undefined,
+      }).then((reply) => {
+        const models = modelsFromReply(reply);
+        if (!fetchController.signal.aborted && !this.closed) {
+          if (this.modelCache.size >= MODEL_CACHE_MAX_ENTRIES) {
+            const oldest = this.modelCache.keys().next().value;
+            if (oldest !== undefined) this.modelCache.delete(oldest);
+          }
+          this.modelCache.set(auth.fingerprint, {
+            models,
+            expiresAt: Date.now() + MODEL_CACHE_TTL_MS,
+            providerTuples: buildProviderTuples(auth),
+          });
+        }
+        return models;
+      });
+      entry = { promise: fetchPromise, controller: fetchController, waiters: 0 };
+      this.inFlightModels.set(auth.fingerprint, entry);
+      const currentEntry = entry;
+      void fetchPromise.then(
+        () => { if (this.inFlightModels.get(auth.fingerprint) === currentEntry) this.inFlightModels.delete(auth.fingerprint); },
+        () => { if (this.inFlightModels.get(auth.fingerprint) === currentEntry) this.inFlightModels.delete(auth.fingerprint); },
+      );
+    }
+
+    const activeEntry = entry;
+    activeEntry.waiters += 1;
+    if (signal.aborted) {
+      activeEntry.waiters -= 1;
+      if (activeEntry.waiters === 0) activeEntry.controller.abort();
+      throw new OpenCodeError("cancelled", "The OpenCode request was cancelled.");
+    }
+    return await new Promise<ModelInfo[]>((resolvePromise, rejectPromise) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return false;
+        settled = true;
+        signal.removeEventListener("abort", onAbort);
+        activeEntry.waiters -= 1;
+        return true;
+      };
+      const onAbort = () => {
+        if (!done()) return;
+        if (activeEntry.waiters === 0) activeEntry.controller.abort();
+        rejectPromise(new OpenCodeError("cancelled", "The OpenCode request was cancelled."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      activeEntry.promise.then(
+        (models) => { if (done()) resolvePromise(models); },
+        (error) => { if (done()) rejectPromise(error); },
+      );
+    });
+  }
+
   private async discoverModels(): Promise<ModelInfo[]> {
     this.requireReady();
     const controller = this.makeController();
@@ -230,12 +377,10 @@ export class OpenCodeRuntime {
       const config = configValuesFrom(fullConfig);
       const { disabledProviders } = policyFrom(config);
       const auth = await waitForAbort(resolveAuth(this.context!, undefined, disabledProviders, fullConfig), controller.signal);
-      const reply = await runIsolated({ kind: "models", auth }, {
-        dataDir: this.context!.dataDir,
-        signal: controller.signal,
-        onMessage: () => undefined,
-      });
-      return modelsFromReply(reply).filter(({ id }) => !disabledProviders.has(id.split("/")[0]));
+      const models = await this.loadModels(auth, controller.signal);
+      return models
+        .filter(({ id }) => !disabledProviders.has(id.split("/")[0]!))
+        .map((model) => structuredClone(model));
     } catch (error) {
       throw this.asError(error, controller.signal.aborted);
     } finally {
@@ -265,7 +410,8 @@ export class OpenCodeRuntime {
       throw error;
     });
     const tools = await this.nativeRegistry;
-    return tools.filter(({ name }) => !policy.disabledTools.includes(name));
+    const disabledSet = new Set(policy.disabledTools);
+    return tools.filter(({ name }) => !disabledSet.has(name));
   }
 
   private async getCapabilities(call: CallInfo): Promise<ProviderCapabilities> {
@@ -377,7 +523,7 @@ export class OpenCodeRuntime {
         if (Object.hasOwn(data, "fast")) effective.fast = data.fast as boolean | undefined;
         if (Object.hasOwn(data, "maxOutputTokens")) effective.maxOutputTokens = data.maxOutputTokens as number | undefined;
         try {
-          validateRequest(effective, options, toolSpecs);
+          validateEditableFields(effective);
           validateModelId(effective.model);
           result = await this.executeRun(effective, eventOptions, toolSpecs, compiledTools, outputValidator, controller!.signal, pendingToolCalls, policy, config, fullConfig);
         } catch (error) {
@@ -443,6 +589,8 @@ export class OpenCodeRuntime {
     const { disableOpenCodeTools, disabledTools } = policy;
     const nativeTools = req.allowNativeTools && options.requestApproval ? await waitForAbort(this.enabledNativeTools(policy, config), signal) : [];
     const enabled = nativeTools.map((tool) => tool.name);
+    const enabledSet = new Set(enabled);
+    const toolSpecMap = new Map(toolSpecs.map((spec) => [spec.name, spec]));
     const sessionOptions: InferenceRunOptions = options.tools
       ? { ...options, signal, tools: { list: () => toolSpecs as InferenceToolSpec[], call: options.tools.call.bind(options.tools) } }
       : { ...options, signal };
@@ -462,14 +610,11 @@ export class OpenCodeRuntime {
         config: policy.session,
         nativeTools: enabled,
         getContextWindow: async () => {
-          const reply = await waitForAbort(runIsolated({ kind: "models", auth }, {
-            dataDir: this.context!.dataDir,
-            signal,
-            onMessage: () => undefined,
-          }), signal);
-          if (reply.kind !== "models") return undefined;
           const modelId = modelWithoutVariant(req.model);
-          return modelsFromReply(reply).find((model) => modelWithoutVariant(model.id) === modelId)?.contextWindow;
+          const cached = this.findContextWindowInCache(auth, modelId);
+          if (cached.hit) return cached.contextWindow;
+          const models = await this.loadModels(auth, signal);
+          return models.find((model) => modelWithoutVariant(model.id) === modelId)?.contextWindow;
         },
       }, async (prepared) => {
         const runPrepared = async (session: PreparedSession): Promise<Reply> => {
@@ -503,7 +648,7 @@ export class OpenCodeRuntime {
               if (message.type === "event") {
                 if (message.event.type === "finish" || message.event.type === "tool_call_start") return;
                 if (message.event.type === "tool_call_end" &&
-                    (message.event.mediation !== "native" || !enabled.includes(message.event.name) || !called.has(message.event.callId))) return;
+                    (message.event.mediation !== "native" || !enabledSet.has(message.event.name) || !called.has(message.event.callId))) return;
                 if (message.event.type === "tool_call_end") questions.delete(message.event.callId);
                 if (message.event.type === "text_delta") text += message.event.text;
                 if (message.event.type === "reasoning_delta") reasoning += message.event.text;
@@ -539,7 +684,7 @@ export class OpenCodeRuntime {
                   const validApproval = typeof message.callId === "string" && message.callId.trim().length > 0 &&
                     typeof message.name === "string" && message.name.trim().length > 0 &&
                     typeof message.input === "object" && message.input !== null && !Array.isArray(message.input);
-                  if (validApproval && enabled.includes(message.name) && options.requestApproval && !signal.aborted) {
+                  if (validApproval && enabledSet.has(message.name) && options.requestApproval && !signal.aborted) {
                     safeCallback(options.onEvent, {
                       type: "tool_call_start", callId: message.callId, name: message.name, input: message.input, mediation: "native",
                     });
@@ -565,7 +710,7 @@ export class OpenCodeRuntime {
                   send({ type: "decision", callId: message.callId, approved: approved === true && !signal.aborted });
                   return;
                 }
-                const spec = toolSpecs.find((item) => item.name === message.name);
+                const spec = toolSpecMap.get(message.name);
                 const validator = compiledTools.get(message.name);
                 safeCallback(options.onEvent, {
                   type: "tool_call_start",

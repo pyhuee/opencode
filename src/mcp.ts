@@ -2,6 +2,17 @@ import type { ToolBridge } from "./tools.js";
 
 export function serveTools(bridge: ToolBridge, signal: AbortSignal) {
   const path = "/" + crypto.randomUUID();
+  const definitionsByName = new Map<string, ToolBridge["definitions"][number]>();
+  const toolsListPayload = {
+    tools: bridge.definitions.map((d) => {
+      if (!definitionsByName.has(d.name)) definitionsByName.set(d.name, d);
+      return {
+        name: d.name.replace(/^windline_/, ""),
+        description: d.description,
+        inputSchema: d.input,
+      };
+    }),
+  };
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -17,22 +28,17 @@ export function serveTools(bridge: ToolBridge, signal: AbortSignal) {
           capabilities: { tools: {} },
           serverInfo: { name: "windline", version: "1" },
         });
-      if (method === "tools/list")
-        return reply({
-          tools: bridge.definitions.map((d) => ({
-            name: d.name.replace(/^windline_/, ""),
-            description: d.description,
-            inputSchema: d.input,
-          })),
-        });
-      const tool = bridge.definitions.find((d) => d.name === "windline_" + params?.name);
+      if (method === "tools/list") return reply(toolsListPayload);
+      const tool = definitionsByName.get("windline_" + params?.name);
       if (method === "tools/call" && tool) {
         try {
           const result = await tool.execute(params.arguments ?? {}, { id: crypto.randomUUID(), signal });
           return reply({
-            content: result.content.map((p) =>
-              p.type === "file" ? { type: "image", mimeType: p.mime, data: p.uri.split(",")[1] } : p,
-            ),
+            content: result.content.map((p) => {
+              if (p.type !== "file") return p;
+              const comma = p.uri.indexOf(",");
+              return { type: "image", mimeType: p.mime, data: comma >= 0 ? p.uri.slice(comma + 1) : undefined };
+            }),
           });
         } catch {
           return reply({ isError: true, content: [{ type: "text", text: "Windline tool failed." }] });

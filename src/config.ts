@@ -101,11 +101,15 @@ export function validateConfig(values: Readonly<Record<string, unknown>>): void 
   validateImportedProfiles(config.importedProviders);
 }
 
-async function availableProviderIds(context: PluginContext, values: RecordValue): Promise<string[]> {
+async function availableProviderIds(
+  context: PluginContext,
+  values: RecordValue,
+  storedIds?: readonly string[],
+): Promise<string[]> {
   const current = record(context.config.get());
   const configured = { ...record(current.providers), ...record(values.providers) };
   const imported = { ...importedProviders(current), ...importedProviders(values) };
-  const stored = await openCodeAuthInternals.listStoredKeyProviderIds(context).catch(() => [] as string[]);
+  const stored = storedIds ?? await openCodeAuthInternals.listStoredKeyProviderIds(context).catch(() => [] as string[]);
   const ids = new Set([
     ...safeProviderIds(values),
     ...Object.keys(configured).filter(isOpenCodeProviderId),
@@ -134,11 +138,12 @@ function canManageCredentials(context: PluginContext, userId: string, actionId: 
 async function describe(context: PluginContext | undefined, query: ConfigQuery): Promise<ConfigDetails> {
   if (!context) return {};
   const values = record(query.values);
-  const ids = await availableProviderIds(context, values);
+  const storedIds = await openCodeAuthInternals.listStoredKeyProviderIds(context).catch(() => [] as string[]);
+  const ids = await availableProviderIds(context, values, storedIds);
   const current = record(context.config.get());
   const configured = record(current.providers);
   const storedConfigured = record(values.providers);
-  const stored = new Set(await openCodeAuthInternals.listStoredKeyProviderIds(context).catch(() => [] as string[]));
+  const stored = new Set(storedIds);
   const actions: NonNullable<ConfigDetails["actions"]>[number][] = [];
   const displays: NonNullable<ConfigDetails["displays"]>[number][] = [];
 

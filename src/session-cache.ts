@@ -14,6 +14,7 @@ const LOCK_WAIT_MS = 30_000;
 const LOCK_RETRY_MS = 25;
 const LOCK_STALE_MS = 2 * 60_000;
 const PRUNE_INTERVAL_MS = 5 * 60_000;
+const PRUNE_CONCURRENCY = 8;
 const lastPruneAt = new Map<string, number>();
 
 export type SessionRecord = {
@@ -40,6 +41,7 @@ export class SessionCache {
   readonly dataDir: string;
   readonly sessionsDir: string;
   private readonly ttlMs: number;
+  private exclusiveDepth = 0;
 
   constructor(dataDir: string, ttlDays = DEFAULT_TTL_DAYS) {
     if (typeof dataDir !== "string" || !dataDir.trim()) throw new TypeError("Session cache dataDir must be a non-empty path.");
@@ -54,33 +56,37 @@ export class SessionCache {
   async initialize(): Promise<void> {
     await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
     await assertNoSymlinkAncestors(this.dataDir);
-    await assertDirectory(this.dataDir);
-    await chmod(this.dataDir, 0o700);
-    await mkdir(this.sessionsDir, { recursive: true, mode: 0o700 });
-    await assertDirectory(this.sessionsDir);
-    await chmod(this.sessionsDir, 0o700);
-    for (const name of ["records", "native", "locks"]) {
-      const path = join(this.sessionsDir, name);
-      await mkdir(path, { recursive: true, mode: 0o700 });
-      await assertDirectory(path);
-      await chmod(path, 0o700);
-    }
+    const dataStat = await lstat(this.dataDir);
+    if (dataStat.isSymbolicLink() || !dataStat.isDirectory()) throw unsafe("Session cache directories must not be symbolic links.");
+    if ((dataStat.mode & 0o077) !== 0) await chmod(this.dataDir, 0o700);
+    await ensurePrivateDirectory(this.sessionsDir);
+    await Promise.all([
+      ensurePrivateDirectory(join(this.sessionsDir, "records")),
+      ensurePrivateDirectory(join(this.sessionsDir, "native")),
+      ensurePrivateDirectory(join(this.sessionsDir, "locks")),
+    ]);
+  }
+
+  private async ensureInitialized(): Promise<void> {
+    if (this.exclusiveDepth === 0) await this.initialize();
   }
 
   async runExclusive<T>(key: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     await this.initialize();
     const lockPath = this.lockPath(key);
     const handle = await this.acquire(lockPath, signal);
+    this.exclusiveDepth += 1;
     try {
       await this.prune(key);
       return await fn();
     } finally {
+      this.exclusiveDepth -= 1;
       await releaseLock(lockPath, handle);
     }
   }
 
   async get(key: string): Promise<SessionRecord | undefined> {
-    await this.initialize();
+    await this.ensureInitialized();
     const path = this.recordPath(key);
     let handle;
     try {
@@ -106,8 +112,18 @@ export class SessionCache {
     }
   }
 
+  async verifyNativeDb(key: string, dbPath: string): Promise<boolean> {
+    try {
+      await assertNativePath(dbPath, this.nativeRoot(key));
+      return await regularFileExists(dbPath);
+    } catch (error) {
+      if (isUnsafe(error)) throw error;
+      return false;
+    }
+  }
+
   async set(key: string, record: SessionRecord): Promise<void> {
-    await this.initialize();
+    await this.ensureInitialized();
     const safe = parseRecord(record, this.nativeRoot(key));
     if (!safe) throw new TypeError("Invalid session cache record.");
     await assertNativePath(safe.dbPath, this.nativeRoot(key));
@@ -136,11 +152,9 @@ export class SessionCache {
   }
 
   async allocateDbPath(key: string): Promise<string> {
-    await this.initialize();
+    await this.ensureInitialized();
     const root = this.nativeRoot(key);
-    await mkdir(root, { recursive: true, mode: 0o700 });
-    await assertDirectory(root);
-    await chmod(root, 0o700);
+    await ensurePrivateDirectory(root);
     const privateDir = join(root, randomUUID());
     await mkdir(privateDir, { mode: 0o700 });
     await assertDirectory(privateDir);
@@ -148,7 +162,11 @@ export class SessionCache {
   }
 
   async delete(key: string): Promise<void> {
-    await this.initialize();
+    await this.ensureInitialized();
+    await this.deleteInitialized(key);
+  }
+
+  private async deleteInitialized(key: string): Promise<void> {
     await this.removeRecord(key);
     const root = this.nativeRoot(key);
     const stat = await lstat(root).catch(() => undefined);
@@ -158,7 +176,7 @@ export class SessionCache {
   }
 
   async removeNativePath(key: string, dbPath: string): Promise<void> {
-    await this.initialize();
+    await this.ensureInitialized();
     await assertNativePath(dbPath, this.nativeRoot(key));
     const privateDir = dirname(dbPath);
     const stat = await lstat(privateDir).catch(() => undefined);
@@ -168,45 +186,45 @@ export class SessionCache {
   }
 
   async prune(exceptKey?: string): Promise<void> {
-    await this.initialize();
     const now = Date.now();
     const lastPrune = lastPruneAt.get(this.sessionsDir);
     if (lastPrune !== undefined && now - lastPrune < PRUNE_INTERVAL_MS) return;
+    await this.ensureInitialized();
     lastPruneAt.set(this.sessionsDir, now);
 
     const recordsDir = join(this.sessionsDir, "records");
-    for (const name of await readdir(recordsDir)) {
-      if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const recordNames = (await readdir(recordsDir)).filter((name) => /^[a-f0-9]{64}\.json$/.test(name));
+    await runBounded(recordNames, PRUNE_CONCURRENCY, async (name) => {
       const key = name.slice(0, -5);
-      if (key === exceptKey) continue;
+      if (key === exceptKey) return;
       const path = join(recordsDir, name);
       const stat = await lstat(path).catch(() => undefined);
-      if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (!stat || stat.isSymbolicLink() || !stat.isFile()) return;
       const handle = await this.tryAcquire(this.lockPath(key));
-      if (!handle) continue;
+      if (!handle) return;
       try {
-        if (await this.recordIsOld(key, path)) await this.delete(key);
+        if (await this.recordIsOld(key, path)) await this.deleteInitialized(key);
       } finally {
         await releaseLock(this.lockPath(key), handle);
       }
-    }
+    });
     const nativeDir = join(this.sessionsDir, "native");
-    for (const name of await readdir(nativeDir)) {
-      if (!/^[a-f0-9]{64}$/.test(name) || name === exceptKey) continue;
+    const nativeNames = (await readdir(nativeDir)).filter((name) => /^[a-f0-9]{64}$/.test(name) && name !== exceptKey);
+    await runBounded(nativeNames, PRUNE_CONCURRENCY, async (name) => {
       const path = join(nativeDir, name);
       const stat = await lstat(path).catch(() => undefined);
-      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return;
       const handle = await this.tryAcquire(this.lockPath(name));
-      if (!handle) continue;
+      if (!handle) return;
       try {
         const current = await lstat(path).catch(() => undefined);
-        if (!current || current.isSymbolicLink() || !current.isDirectory()) continue;
+        if (!current || current.isSymbolicLink() || !current.isDirectory()) return;
         const lastUsed = await this.nativeTreeMtime(name).catch(() => current.mtimeMs);
         if (Date.now() - lastUsed > this.ttlMs) await removeTreeNoSymlinks(path);
       } finally {
         await releaseLock(this.lockPath(name), handle);
       }
-    }
+    });
   }
 
   private async recordIsOld(key: string, path: string): Promise<boolean> {
@@ -302,40 +320,55 @@ export class SessionCache {
 export function canResume(record: SessionRecord, handoff: ContextHandoff, compatibility: string, provider = "windline-opencode"): boolean {
   try {
     if (!validRecordShape(record) || !validHandoff(handoff) || record.pending || !record.nativeId || record.compatibility !== compatibility) return false;
-    if (handoff.input && !validInputBoundary(handoff)) return false;
-    if (record.awaitingCompactionMarker && (!handoff.entries[0] || !matchesMostRecentCompaction(record, handoff.entries[0]!, provider))) return false;
-    if (!compactionsCompatible(record, handoff.entries, provider)) return false;
-    const seenHashById = new Map(record.seen.map((seen) => [seen.id, seen.hash]));
-    const seenIndexById = new Map(record.seen.map((seen, index) => [seen.id, index]));
+    const leadingMatchesMostRecent = Boolean(handoff.entries[0] && matchesMostRecentCompaction(record, handoff.entries[0]!, provider));
+    if (record.awaitingCompactionMarker && !leadingMatchesMostRecent) return false;
+    const seenHashById = new Map<string, string>();
+    const seenIndexById = new Map<string, number>();
+    for (let i = 0; i < record.seen.length; i += 1) {
+      const seen = record.seen[i]!;
+      seenHashById.set(seen.id, seen.hash);
+      seenIndexById.set(seen.id, i);
+    }
+    if (!compactionsCompatible(record, handoff.entries, provider, seenHashById, leadingMatchesMostRecent)) return false;
+    const servedSet = new Set(record.served);
     const positions = new Map<string, { index: number; hash: string }>();
     for (let index = 0; index < handoff.entries.length; index += 1) {
       const entry = handoff.entries[index]!;
       if (positions.has(entry.id)) return false;
       const alreadySeen = seenHashById.get(entry.id) === entry.hash;
-      const markerIsExpected = index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider);
-      if (entry.origin?.provider === provider && !wasServed(record, entry, provider) && !alreadySeen && !markerIsExpected) return false;
+      const markerIsExpected = index === 0 && Boolean(record.awaitingCompactionMarker) && leadingMatchesMostRecent;
+      if (entry.origin?.provider === provider && !wasServedInSet(servedSet, entry, provider) && !alreadySeen && !markerIsExpected) return false;
       positions.set(entry.id, { index, hash: entry.hash });
     }
+    const inputIndex = handoff.input ? (positions.get(handoff.input.fromEntryId)?.index ?? -1) : -1;
+    if (handoff.input && inputIndex < 0) return false;
+
+    let compactionBoundaryIndex = -1;
+    if (record.awaitingCompactionMarker && leadingMatchesMostRecent && handoff.entries[0]) {
+      const part = handoff.entries[0]!.parts.find((item) => item.type === "compaction" && item.provider === provider);
+      if (part && part.type === "compaction") {
+        compactionBoundaryIndex = seenIndexById.get(part.coversThroughMessageId) ?? -1;
+      }
+    }
+
     let previousIndex = -1;
     const seenIds = new Set<string>();
-    for (const seen of record.seen) {
+    for (let i = 0; i < record.seen.length; i += 1) {
+      const seen = record.seen[i]!;
       if (seenIds.has(seen.id)) return false;
       seenIds.add(seen.id);
       const current = positions.get(seen.id);
       if (!current) {
-        if (coveredByOwnCompaction(record, handoff.entries, seen.id, provider, seenIndexById)) continue;
+        if (i <= compactionBoundaryIndex) continue;
         return false;
       }
       if (current.hash !== seen.hash || current.index <= previousIndex) return false;
       previousIndex = current.index;
     }
-    const inputIndex = handoff.input
-      ? handoff.entries.findIndex((entry) => entry.id === handoff.input!.fromEntryId)
-      : -1;
     if (handoff.input && inputIndex <= previousIndex) return false;
     for (let index = 0; index < previousIndex; index += 1) {
       const entry = handoff.entries[index]!;
-      if (seenIds.has(entry.id) || (index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider))) continue;
+      if (seenIds.has(entry.id) || (index === 0 && record.awaitingCompactionMarker && leadingMatchesMostRecent)) continue;
       return false;
     }
     return true;
@@ -358,6 +391,7 @@ export function compactionHead(
   if (!record.seen.length || handoff.input || !canResume(record, handoff, record.compatibility, provider)) return undefined;
   const positions = new Map(handoff.entries.map((entry, index) => [entry.id, index]));
   const seenHashById = new Map(record.seen.map((entry) => [entry.id, entry.hash]));
+  const servedSet = new Set(record.served);
   const lastSeenIndex = record.seen.reduce((last, item) => {
     return seenHashById.get(item.id) === item.hash ? Math.max(last, positions.get(item.id) ?? -1) : last;
   }, -1);
@@ -365,7 +399,7 @@ export function compactionHead(
     const entry = handoff.entries[index]!;
     if (seenHashById.get(entry.id) === entry.hash) continue;
     if (index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider)) continue;
-    if (index <= lastSeenIndex || !isOwnOutput(entry, record, provider)) return undefined;
+    if (index <= lastSeenIndex || !isOwnOutputInSet(entry, servedSet, provider)) return undefined;
   }
   const last = handoff.entries.at(-1);
   if (!last) return undefined;
@@ -380,8 +414,19 @@ export function missedHistory(record: SessionRecord, handoff: ContextHandoff, pr
   if (!validHandoff(handoff)) return [];
   const prior = entriesBeforeInput(handoff);
   if (!canResume(record, handoff, record.compatibility, provider)) return freshHistory(prior);
+  return filterMissed(record, prior, provider);
+}
+
+/** Internal fast path when the caller has already verified `canResume(record, handoff, compatibility, provider)`. */
+export function missedHistoryForResumed(record: SessionRecord, handoff: ContextHandoff, provider = "windline-opencode"): HandoffEntry[] {
+  if (!validHandoff(handoff)) return [];
+  return filterMissed(record, entriesBeforeInput(handoff), provider);
+}
+
+function filterMissed(record: SessionRecord, prior: HandoffEntry[], provider: string): HandoffEntry[] {
   const seen = new Set(record.seen.map((entry) => entry.id));
-  return prior.filter((entry) => !seen.has(entry.id) && !wasServed(record, entry, provider) &&
+  const servedSet = new Set(record.served);
+  return prior.filter((entry) => !seen.has(entry.id) && !wasServedInSet(servedSet, entry, provider) &&
     !matchesOwnCompaction(record, entry, provider) && importable(entry));
 }
 
@@ -402,16 +447,17 @@ function entriesBeforeInput(handoff: ContextHandoff): HandoffEntry[] {
   return index < 0 ? [] : handoff.entries.slice(0, index);
 }
 
-function validInputBoundary(handoff: ContextHandoff): boolean {
-  return !!handoff.input && handoff.entries.filter((entry) => entry.id === handoff.input!.fromEntryId).length === 1;
-}
-
-function compactionsCompatible(record: SessionRecord, entries: HandoffEntry[], provider: string): boolean {
-  const seenHashById = new Map(record.seen.map((seen) => [seen.id, seen.hash]));
+function compactionsCompatible(
+  record: SessionRecord,
+  entries: HandoffEntry[],
+  provider: string,
+  seenHashById: Map<string, string>,
+  leadingMatchesMostRecent: boolean,
+): boolean {
   for (let index = 0; index < entries.length; index += 1) {
     const entry = entries[index]!;
     if (!hasCompactionPart(entry)) continue;
-    if (index === 0 && record.awaitingCompactionMarker && matchesMostRecentCompaction(record, entry, provider)) continue;
+    if (index === 0 && record.awaitingCompactionMarker && leadingMatchesMostRecent) continue;
     if (seenHashById.get(entry.id) === entry.hash && matchesOwnCompaction(record, entry, provider)) continue;
     return false;
   }
@@ -431,34 +477,19 @@ function matchesMostRecentCompaction(record: SessionRecord, entry: HandoffEntry,
     report.coversThroughMessageId === part.coversThroughMessageId && (report.summary ?? null) === (part.summary ?? null));
 }
 
-function coveredByOwnCompaction(
-  record: SessionRecord,
-  entries: HandoffEntry[],
-  missingId: string,
-  provider: string,
-  seenIndexById: Map<string, number>,
-): boolean {
-  const seenIndex = seenIndexById.get(missingId) ?? -1;
-  if (seenIndex < 0 || !record.awaitingCompactionMarker || !entries[0] || !matchesMostRecentCompaction(record, entries[0]!, provider)) return false;
-  const part = entries[0]!.parts.find((item) => item.type === "compaction" && item.provider === provider);
-  if (!part || part.type !== "compaction") return false;
-  const boundaryIndex = seenIndexById.get(part.coversThroughMessageId) ?? -1;
-  return boundaryIndex >= 0 && seenIndex <= boundaryIndex;
-}
-
 function hasCompactionPart(entry: HandoffEntry): boolean {
   return entry.parts.some((part) => part.type === "compaction");
 }
 
-function isOwnOutput(entry: HandoffEntry, record: SessionRecord, provider: string): boolean {
+function isOwnOutputInSet(entry: HandoffEntry, servedSet: ReadonlySet<string>, provider: string): boolean {
   const hasToolActivity = entry.role === "tool" || entry.parts.some((part) => part.type === "tool_call" || part.type === "tool_result");
   const assistantOrTool = entry.role === "assistant" || entry.role === "tool" || hasToolActivity;
-  return entry.kind === "message" && assistantOrTool && wasServed(record, entry, provider);
+  return entry.kind === "message" && assistantOrTool && wasServedInSet(servedSet, entry, provider);
 }
 
-function wasServed(record: SessionRecord, entry: HandoffEntry, provider: string): boolean {
+function wasServedInSet(servedSet: ReadonlySet<string>, entry: HandoffEntry, provider: string): boolean {
   if (entry.origin?.provider !== provider) return false;
-  if (typeof entry.origin.runId !== "string" || !record.served.includes(entry.origin.runId)) return false;
+  if (typeof entry.origin.runId !== "string" || !servedSet.has(entry.origin.runId)) return false;
   return true;
 }
 
@@ -585,6 +616,26 @@ async function assertDirectory(path: string): Promise<void> {
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafe("Session cache directories must not be symbolic links.");
 }
 
+async function ensurePrivateDirectory(path: string): Promise<void> {
+  await mkdir(path, { recursive: true, mode: 0o700 });
+  const stat = await lstat(path);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) throw unsafe("Session cache directories must not be symbolic links.");
+  if ((stat.mode & 0o077) !== 0) await chmod(path, 0o700);
+}
+
+async function runBounded<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return;
+  let next = 0;
+  const workers = Math.min(limit, items.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      await fn(items[index]!);
+    }
+  }));
+}
+
 async function regularFileExists(path: string): Promise<boolean> {
   try {
     const stat = await lstat(path);
@@ -611,13 +662,19 @@ async function assertNativePath(dbPath: string, root: string): Promise<void> {
 }
 
 async function assertNoSymlinkAncestors(path: string): Promise<void> {
+  const ancestors: string[] = [];
   let current = resolve(path);
   while (current !== dirname(current)) {
-    const stat = await lstat(current);
-    if (stat.isSymbolicLink()) throw unsafe("Session cache paths must not contain symbolic links.");
+    ancestors.push(current);
     current = dirname(current);
   }
-  const root = await lstat(current);
+  const [ancestorStats, root] = await Promise.all([
+    Promise.all(ancestors.map((item) => lstat(item))),
+    lstat(current),
+  ]);
+  for (const stat of ancestorStats) {
+    if (stat.isSymbolicLink()) throw unsafe("Session cache paths must not contain symbolic links.");
+  }
   if (root.isSymbolicLink() || !root.isDirectory()) throw unsafe("Session cache root path is unsafe.");
 }
 
@@ -659,7 +716,6 @@ async function createLock(path: string) {
     0o600);
   try {
     await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }), "utf8");
-    await handle.sync();
     return handle;
   } catch (error) {
     const owned = await handle.stat().catch(() => undefined);

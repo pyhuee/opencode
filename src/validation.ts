@@ -15,8 +15,27 @@ import type { FromChild, Reply } from "./protocol.js";
 
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 const ROLES = new Set<InferenceMessageRole>(["user", "assistant", "system", "tool"]);
+const FINISH_REASONS = new Set(["stop", "length", "cancelled", "error"]);
+const INFERENCE_ERROR_CODE_SET = new Set([
+  "context_overflow", "rate_limit", "auth", "permission_denied", "model_not_found",
+  "invalid_request", "cancelled", "provider_unavailable", "provider_error",
+]);
+const TOOL_ERROR_CODES = new Set([
+  "TOOL_NOT_FOUND", "TOOL_INVALID_INPUT", "TOOL_INVALID_OUTPUT", "TOOL_RUN_CANCELLED", "TOOL_PERMISSION_DENIED",
+  "TOOL_TIMEOUT", "TOOL_ABORTED", "TOOL_EXECUTION_ERROR", "TOOL_PROVIDER_UNLOADED", "TOOL_PROVIDER_KIA",
+  "TOOL_PROVIDER_MIA", "TOOL_OUTCOME_UNKNOWN",
+]);
 const MIME_TYPE = /^[\w.+-]+\/[\w.+-]+$/;
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_CHAR = new Uint8Array(128);
+for (let c = 65; c <= 90; c++) BASE64_CHAR[c] = 1; // A-Z
+for (let c = 97; c <= 122; c++) BASE64_CHAR[c] = 1; // a-z
+for (let c = 48; c <= 57; c++) BASE64_CHAR[c] = 1; // 0-9
+BASE64_CHAR[43] = 1; // +
+BASE64_CHAR[47] = 1; // /
+
+const sharedAjv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
+const MAX_SCHEMA_CACHE_ENTRIES = 512;
+const schemaValidatorCache = new Map<string, (value: unknown) => boolean>();
 
 function invalidRequest(): never {
   throw new OpenCodeError("invalid_request", "The inference request is malformed.");
@@ -31,7 +50,20 @@ function isString(value: unknown): value is string {
 }
 
 function isBase64(value: unknown): value is string {
-  return typeof value === "string" && BASE64.test(value);
+  if (typeof value !== "string") return false;
+  const len = value.length;
+  if (len === 0) return true;
+  if ((len & 3) !== 0) return false;
+  let end = len;
+  if (value.charCodeAt(len - 1) === 61) {
+    end = len - 1;
+    if (value.charCodeAt(len - 2) === 61) end = len - 2;
+  }
+  for (let i = 0; i < end; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 128 || BASE64_CHAR[code] !== 1) return false;
+  }
+  return true;
 }
 
 function isMimeType(value: unknown): value is string {
@@ -128,13 +160,45 @@ export function readToolSpecs(value: unknown): InferenceToolSpec[] {
     invalidRequest();
   }
   if (!Array.isArray(specs)) invalidRequest();
-  if (!isJsonValue(specs)) invalidRequest();
-  let snapshot: unknown;
-  try { snapshot = JSON.parse(JSON.stringify(specs)); }
-  catch { invalidRequest(); }
+  const snapshot = cloneAndFreezeJson(specs);
   if (!Array.isArray(snapshot)) invalidRequest();
   validateToolSpecs(snapshot);
-  return deepFreeze(snapshot) as InferenceToolSpec[];
+  return snapshot as InferenceToolSpec[];
+}
+
+function cloneAndFreezeJson(value: unknown, seen = new Set<object>()): unknown {
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) invalidRequest();
+    return value === 0 ? 0 : value;
+  }
+  if (typeof value !== "object") invalidRequest();
+  if (seen.has(value)) invalidRequest();
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out = new Array<unknown>(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        if (!(i in value)) invalidRequest();
+        out[i] = cloneAndFreezeJson(value[i], seen);
+      }
+      return Object.freeze(out);
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) invalidRequest();
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value)) {
+      const cloned = cloneAndFreezeJson((value as Record<string, unknown>)[key], seen);
+      if (key === "__proto__") {
+        Object.defineProperty(out, key, { value: cloned, enumerable: true, configurable: true, writable: true });
+      } else {
+        out[key] = cloned;
+      }
+    }
+    return Object.freeze(out);
+  } finally {
+    seen.delete(value);
+  }
 }
 
 function isJsonValue(value: unknown, seen = new Set<object>()): boolean {
@@ -151,14 +215,6 @@ function isJsonValue(value: unknown, seen = new Set<object>()): boolean {
   return valid;
 }
 
-function deepFreeze<T>(value: T): T {
-  if (value && typeof value === "object" && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const child of Object.values(value as Record<string, unknown>)) deepFreeze(child);
-  }
-  return value;
-}
-
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (isObject(value)) {
@@ -167,13 +223,21 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
-function sameToolSpecs(left: readonly InferenceToolSpec[], right: readonly InferenceToolSpec[]): boolean {
+function sameToolSpecs(left: readonly unknown[], right: readonly InferenceToolSpec[]): boolean {
   if (left.length !== right.length) return false;
-  const canonical = (specs: readonly InferenceToolSpec[]) => specs
+  if (left.length === 0) return true;
+  const leftCanonical: string[] = new Array(left.length);
+  for (let i = 0; i < left.length; i += 1) {
+    const spec = left[i];
+    if (!isObject(spec) || typeof spec.name !== "string" || typeof spec.description !== "string" || !isObject(spec.inputSchema)) {
+      return false;
+    }
+    leftCanonical[i] = canonicalJson({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema });
+  }
+  leftCanonical.sort();
+  const rightCanonical = right
     .map((spec) => canonicalJson({ name: spec.name, description: spec.description, inputSchema: spec.inputSchema }))
     .sort();
-  const leftCanonical = canonical(left);
-  const rightCanonical = canonical(right);
   return leftCanonical.every((spec, index) => spec === rightCanonical[index]);
 }
 
@@ -186,7 +250,7 @@ function validateHandoff(
   value: unknown,
   options: InferenceRunOptions,
   toolSpecs: readonly InferenceToolSpec[],
-  flags: { requireInput?: boolean; requireAttachments?: boolean; requireToolBridge?: boolean } = {},
+  flags: { requireInput?: boolean; requireAttachments?: boolean; requireToolBridge?: boolean; skipToolValidation?: boolean } = {},
 ): void {
   if (!isObject(value) || value.version !== 1 || !isString(value.sessionId) || !Array.isArray(value.entries) || !Array.isArray(value.tools)) invalidRequest();
   if (!isObject(value.target) || !isString(value.target.provider) || !isString(value.target.model)) invalidRequest();
@@ -202,7 +266,7 @@ function validateHandoff(
   if (value.estimates !== undefined) {
     if (!isObject(value.estimates) || Object.values(value.estimates).some((estimate) => typeof estimate !== "number" || !Number.isFinite(estimate) || estimate < 0)) invalidRequest();
   }
-  validateToolSpecs(value.tools);
+  if (!flags.skipToolValidation) validateToolSpecs(value.tools);
 
   const requireInput = flags.requireInput !== false;
   if (requireInput && (!isObject(value.input) || !isString(value.input.fromEntryId) || value.entries.length === 0)) invalidRequest();
@@ -277,13 +341,25 @@ export function validateRequest(
   const handoff = value.handoff;
   if (handoff !== undefined) {
     if (!isObject(handoff) || !Array.isArray(handoff.tools)) invalidRequest();
-    validateHandoff(handoff, options, toolSpecs);
-    if (!sameToolSpecs(handoff.tools as InferenceToolSpec[], toolSpecs)) invalidRequest();
+    if (!sameToolSpecs(handoff.tools, toolSpecs)) invalidRequest();
+    validateHandoff(handoff, options, toolSpecs, { skipToolValidation: true });
   }
   if (value.outputSchema !== undefined) {
     if (!isObject(value.outputSchema)) invalidRequest();
     compileSchema(value.outputSchema);
   }
+}
+
+export function validateEditableFields(value: {
+  model?: unknown;
+  effort?: unknown;
+  fast?: unknown;
+  maxOutputTokens?: unknown;
+}): void {
+  if (!isString(value.model) || !value.model.trim()) invalidRequest();
+  if (value.effort !== undefined && !EFFORTS.includes(value.effort as (typeof EFFORTS)[number])) invalidRequest();
+  if (value.maxOutputTokens !== undefined && (!Number.isSafeInteger(value.maxOutputTokens) || (value.maxOutputTokens as number) < 1)) invalidRequest();
+  if (value.fast !== undefined && typeof value.fast !== "boolean") invalidRequest();
 }
 
 export function validateCompactRequest(value: unknown): asserts value is InferenceCompactRequest {
@@ -297,10 +373,32 @@ export function validateCompactRequest(value: unknown): asserts value is Inferen
 }
 
 export function compileSchema(schema: Record<string, unknown>): (value: unknown) => boolean {
+  let key: string | undefined;
   try {
-    const ajv = new Ajv2020({ allErrors: false, strict: false, validateFormats: false });
+    key = JSON.stringify(schema);
+  } catch {
+    key = undefined;
+  }
+  if (key !== undefined) {
+    const cached = schemaValidatorCache.get(key);
+    if (cached !== undefined) {
+      schemaValidatorCache.delete(key);
+      schemaValidatorCache.set(key, cached);
+      return cached;
+    }
+  }
+  const isolated = key === undefined || key.includes('"$id"') || key.includes('"$dynamicAnchor"');
+  const ajv = isolated ? new Ajv2020({ allErrors: false, strict: false, validateFormats: false }) : sharedAjv;
+  try {
     const validator = ajv.compile(schema);
     if ((validator as typeof validator & { $async?: boolean }).$async) throw new Error("Async JSON Schema validators are not supported.");
+    if (key !== undefined) {
+      if (schemaValidatorCache.size >= MAX_SCHEMA_CACHE_ENTRIES) {
+        const oldest = schemaValidatorCache.keys().next().value;
+        if (oldest !== undefined) schemaValidatorCache.delete(oldest);
+      }
+      schemaValidatorCache.set(key, validator);
+    }
     return validator;
   } catch {
     throw new OpenCodeError("invalid_request", "The supplied JSON Schema 2020-12 document is invalid.");
@@ -316,13 +414,11 @@ export function validateRunResult(
   outputSchema?: Record<string, unknown>,
   outputValidator?: (candidate: unknown) => boolean,
 ): asserts value is InferenceRunResult {
-  if (!isObject(value) || !["stop", "length", "cancelled", "error"].includes(String(value.reason)) || typeof value.text !== "string") {
+  if (!isObject(value) || !FINISH_REASONS.has(String(value.reason)) || typeof value.text !== "string") {
     throw new OpenCodeError("provider_error", "OpenCode returned an invalid inference result.");
   }
   if (value.reason === "error") {
-    if (!isObject(value.error) || typeof value.error.code !== "string" || ![
-      "context_overflow", "rate_limit", "auth", "permission_denied", "model_not_found", "invalid_request", "cancelled", "provider_unavailable", "provider_error",
-    ].includes(value.error.code) || typeof value.error.message !== "string" || typeof value.error.retryable !== "boolean") {
+    if (!isObject(value.error) || typeof value.error.code !== "string" || !INFERENCE_ERROR_CODE_SET.has(value.error.code) || typeof value.error.message !== "string" || typeof value.error.retryable !== "boolean") {
       throw new OpenCodeError("provider_error", "OpenCode returned an invalid inference error.");
     }
   }
@@ -376,15 +472,18 @@ export function isInferenceStreamEvent(value: unknown): value is InferenceStream
       return typeof value.callId === "string" && typeof value.name === "string" &&
         (value.mediation === "windline" || value.mediation === "native") && isToolResult(value.result);
     case "finish":
-      return ["stop", "length", "cancelled", "error"].includes(String(value.reason));
+      return FINISH_REASONS.has(String(value.reason));
     default:
       return false;
   }
 }
 
 function isUsage(value: unknown): boolean {
-  return isObject(value) && finiteNonNegative(value.inputTokens) && finiteNonNegative(value.outputTokens) &&
-    [value.reasoningTokens, value.cacheReadTokens, value.cacheWriteTokens, value.contextTokens].every((item) => item === undefined || finiteNonNegative(item));
+  if (!isObject(value) || !finiteNonNegative(value.inputTokens) || !finiteNonNegative(value.outputTokens)) return false;
+  return (value.reasoningTokens === undefined || finiteNonNegative(value.reasoningTokens))
+    && (value.cacheReadTokens === undefined || finiteNonNegative(value.cacheReadTokens))
+    && (value.cacheWriteTokens === undefined || finiteNonNegative(value.cacheWriteTokens))
+    && (value.contextTokens === undefined || finiteNonNegative(value.contextTokens));
 }
 
 function isToolResult(value: unknown): boolean {
@@ -396,11 +495,7 @@ function isToolResult(value: unknown): boolean {
     if (part.type === "resource") return isString(part.uri) && (part.text === undefined || typeof part.text === "string") && (part.mimeType === undefined || isMimeType(part.mimeType));
     return false;
   }) && (value.isError === undefined || typeof value.isError === "boolean") &&
-    (value.errorCode === undefined || [
-      "TOOL_NOT_FOUND", "TOOL_INVALID_INPUT", "TOOL_INVALID_OUTPUT", "TOOL_RUN_CANCELLED", "TOOL_PERMISSION_DENIED",
-      "TOOL_TIMEOUT", "TOOL_ABORTED", "TOOL_EXECUTION_ERROR", "TOOL_PROVIDER_UNLOADED", "TOOL_PROVIDER_KIA",
-      "TOOL_PROVIDER_MIA", "TOOL_OUTCOME_UNKNOWN",
-    ].includes(String(value.errorCode))) &&
+    (value.errorCode === undefined || TOOL_ERROR_CODES.has(String(value.errorCode))) &&
     (value.cancelled === undefined || typeof value.cancelled === "boolean");
 }
 
@@ -421,9 +516,7 @@ export function isFromChild(value: unknown): value is FromChild {
 }
 
 function isInferenceError(value: unknown): value is InferenceError {
-  return isObject(value) && typeof value.code === "string" && [
-    "context_overflow", "rate_limit", "auth", "permission_denied", "model_not_found", "invalid_request", "cancelled", "provider_unavailable", "provider_error",
-  ].includes(value.code) && typeof value.message === "string" && typeof value.retryable === "boolean";
+  return isObject(value) && typeof value.code === "string" && INFERENCE_ERROR_CODE_SET.has(value.code) && typeof value.message === "string" && typeof value.retryable === "boolean";
 }
 
 function isReply(value: unknown): value is Reply {

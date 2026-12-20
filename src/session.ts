@@ -10,7 +10,7 @@ import type {
 import type { Prompt } from "./protocol.js";
 import { buildPrompt, type HistoryOptions } from "./handoff.js";
 import type { PromptInput } from "./attachments.js";
-import { canResume, compactionHead, missedHistory, SessionCache, type SessionRecord } from "./session-cache.js";
+import { canResume, compactionHead, missedHistoryForResumed, SessionCache, type SessionRecord } from "./session-cache.js";
 
 const PROVIDER_ID = "windline-opencode";
 const DEFAULT_TTL_DAYS = 30;
@@ -78,7 +78,9 @@ export async function withSession<T>(
     userKey,
     auth: hash(authKey),
   }));
-  const compatibility = makeCompatibility(req, key, args.nativeTools);
+  const reqSystemPromptHash = systemPromptHash(req);
+  const reqToolsHash = toolsHash(req.handoff);
+  const compatibility = makeCompatibility(req, key, reqSystemPromptHash, reqToolsHash, args.nativeTools);
   let contextWindowPromise: Promise<number | undefined> | undefined;
   const lookupContextWindow = (): Promise<number | undefined> => contextWindowPromise ??= (async () => {
     try {
@@ -97,12 +99,15 @@ export async function withSession<T>(
     if (isCompact) {
       previous = await cache.get(key);
       const supportedInstructions = compactRequest?.instructions === undefined;
-      const completeHead = previous && handoff ? compactionHead(previous, handoff, PROVIDER_ID) : undefined;
       // Compaction has no tools. The prior turn may have opted out of all configured built-ins.
-      const priorCompatibility = previous?.compatibility === compatibility ? compatibility : makeCompatibility(req, key);
-      const valid = !!previous && supportedInstructions && previous.compatibility === priorCompatibility &&
-        previous.model === req.model && previous.systemPromptHash === systemPromptHash(req) &&
-        previous.toolsHash === toolsHash(req.handoff) && canResume(previous, req.handoff, priorCompatibility, PROVIDER_ID) && !!completeHead;
+      const priorCompatibility = previous?.compatibility === compatibility
+        ? compatibility
+        : makeCompatibility(req, key, reqSystemPromptHash, reqToolsHash);
+      const metadataMatch = !!previous && supportedInstructions && previous.compatibility === priorCompatibility &&
+        previous.model === req.model && previous.systemPromptHash === reqSystemPromptHash &&
+        previous.toolsHash === reqToolsHash;
+      const completeHead = metadataMatch && handoff ? compactionHead(previous!, handoff, PROVIDER_ID) : undefined;
+      const valid = metadataMatch && !!completeHead;
       if (valid && previous) {
         active = {
           dbPath: previous.dbPath,
@@ -122,7 +127,7 @@ export async function withSession<T>(
       const requestEffort = isCompactRequest(req) ? undefined : (req as InferenceRunRequest).effort;
       const valid = !!previous && previous.compatibility === compatibility &&
         previous.model === req.model && previous.effort === requestEffort &&
-        previous.systemPromptHash === systemPromptHash(req) && previous.toolsHash === toolsHash(req.handoff!) &&
+        previous.systemPromptHash === reqSystemPromptHash && previous.toolsHash === reqToolsHash &&
         canResume(previous, req.handoff!, compatibility, PROVIDER_ID);
       if (valid && previous) {
         active = {
@@ -133,7 +138,7 @@ export async function withSession<T>(
         };
       } else {
         active = { dbPath: await cache.allocateDbPath(key), fresh: true };
-        active.record = makeRecord(active.dbPath, req, compatibility);
+        active.record = makeRecord(active.dbPath, req, compatibility, reqSystemPromptHash, reqToolsHash);
       }
     }
 
@@ -146,7 +151,7 @@ export async function withSession<T>(
           contextTokens: active.fresh ? 0 : active.record?.contextTokens ?? 0,
         };
         const missed = !active.fresh && active.record && handoff
-          ? missedHistory({ ...active.record, pending: undefined }, handoff, PROVIDER_ID)
+          ? missedHistoryForResumed(active.record, handoff, PROVIDER_ID)
           : undefined;
         const built = await buildPrompt(req as InferenceRunRequest, opts, {
           ...baseOptions,
@@ -160,7 +165,7 @@ export async function withSession<T>(
       }
       if (!ephemeral && !isCompact && !active.record?.pending) {
         const pending = {
-          ...(active.record ?? makeRecord(active.dbPath, req, compatibility)),
+          ...(active.record ?? makeRecord(active.dbPath, req, compatibility, reqSystemPromptHash, reqToolsHash)),
           pending: randomUUID(),
           updatedAt: Date.now(),
         };
@@ -193,7 +198,7 @@ export async function withSession<T>(
             ...(currentInput ? { currentInput } : {}),
             ...(budgetContextWindow ? { budgetContextWindow } : {}),
           };
-          if (!ephemeral) active.record = makeRecord(active.dbPath, req, compatibility);
+          if (!ephemeral) active.record = makeRecord(active.dbPath, req, compatibility, reqSystemPromptHash, reqToolsHash);
           try {
             const freshSession = await makePrepared();
             if (previousDbPath !== active.dbPath) await cache.removeNativePath(key, previousDbPath).catch(() => undefined);
@@ -221,7 +226,7 @@ export async function withSession<T>(
           const entries = currentHandoff?.entries ?? [];
           const runId = req.runId ?? currentHandoff?.runId;
           const inherited = active.record?.compactions ?? previous?.compactions ?? [];
-          const record = makeRecord(active.dbPath, req, compatibility);
+          const record = makeRecord(active.dbPath, req, compatibility, reqSystemPromptHash, reqToolsHash);
           record.nativeId = nativeId;
           record.seen = entries.map(({ id, hash }) => ({ id, hash }));
           record.served = appendUnique(active.record?.served ?? previous?.served ?? [], runId, MAX_SERVED_RUNS);
@@ -239,8 +244,7 @@ export async function withSession<T>(
           )) record.awaitingCompactionMarker = false;
           record.updatedAt = Date.now();
           await cache.set(key, record);
-          const persisted = await cache.get(key);
-          if (!persisted || persisted.nativeId !== nativeId) {
+          if (!(await cache.verifyNativeDb(key, record.dbPath))) {
             await cache.delete(key);
             throw inferenceError("provider_error", "OpenCode did not persist the native session database.");
           }
@@ -328,14 +332,20 @@ export async function withSession<T>(
   }, opts.signal);
 }
 
-function makeRecord(dbPath: string, req: Request, compatibility: string): SessionRecord {
+function makeRecord(
+  dbPath: string,
+  req: Request,
+  compatibility: string,
+  reqSystemPromptHash: string,
+  reqToolsHash: string,
+): SessionRecord {
   return {
     dbPath,
     compatibility,
     model: req.model,
     ...(!isCompactRequest(req) && req.effort ? { effort: req.effort } : {}),
-    systemPromptHash: systemPromptHash(req),
-    toolsHash: toolsHash(req.handoff),
+    systemPromptHash: reqSystemPromptHash,
+    toolsHash: reqToolsHash,
     seen: [],
     served: [],
     compactions: [],
@@ -343,15 +353,20 @@ function makeRecord(dbPath: string, req: Request, compatibility: string): Sessio
   };
 }
 
-function makeCompatibility(req: Request, key: string, nativeTools?: readonly string[]): string {
-  const handoff = req.handoff;
+function makeCompatibility(
+  req: Request,
+  key: string,
+  reqSystemPromptHash: string,
+  reqToolsHash: string,
+  nativeTools?: readonly string[],
+): string {
   return hash(JSON.stringify({
     key,
     provider: PROVIDER_ID,
     model: req.model,
     workspaceDir: req.workspaceDir ?? "",
-    systemPromptHash: systemPromptHash(req),
-    toolsHash: toolsHash(handoff),
+    systemPromptHash: reqSystemPromptHash,
+    toolsHash: reqToolsHash,
     ...(nativeTools?.length ? { nativeTools } : {}),
   }));
 }

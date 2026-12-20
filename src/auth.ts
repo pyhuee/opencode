@@ -135,7 +135,7 @@ async function ensureAuthDirectory(context: PluginContext): Promise<string> {
     if (!authStat.isDirectory() || authStat.isSymbolicLink()) {
       inferenceError("provider_unavailable", "The OpenCode credential directory must be a real directory.");
     }
-    await chmod(authDirectory(context), 0o700);
+    if ((authStat.mode & 0o077) !== 0) await chmod(authDirectory(context), 0o700);
     return authDirectory(context);
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "ELOOP") {
@@ -196,34 +196,35 @@ async function listStoredKeyFiles(context: PluginContext): Promise<StoredKey[]> 
     if (isNotFound(error)) return [];
     throw error;
   });
-  const result: StoredKey[] = [];
-  for (const filename of filenames) {
-    if (!/^[a-f0-9]{64}\.json$/.test(filename)) continue;
+  const candidates = filenames.filter((filename) => /^[a-f0-9]{64}\.json$/.test(filename));
+  const items = await Promise.all(candidates.map(async (filename): Promise<StoredKey | undefined> => {
     const path = join(directory, filename);
     try {
       const stat = await lstat(path);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16_384) continue;
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16_384) return undefined;
       const handle = await open(path, FS_CONSTANTS.O_RDONLY | (FS_CONSTANTS.O_NOFOLLOW ?? 0));
       let parsed: unknown;
       try {
         const opened = await handle.stat();
-        if (!opened.isFile() || opened.size > 16_384) continue;
+        if (!opened.isFile() || opened.size > 16_384) return undefined;
         parsed = JSON.parse(await handle.readFile("utf8"));
       } finally {
         await handle.close();
       }
-      if (!isRecord(parsed) || typeof parsed.providerID !== "string") continue;
-      if (!isOpenCodeProviderId(parsed.providerID) || filename !== `${hash(parsed.providerID)}.json`) continue;
+      if (!isRecord(parsed) || typeof parsed.providerID !== "string") return undefined;
+      if (!isOpenCodeProviderId(parsed.providerID) || filename !== `${hash(parsed.providerID)}.json`) return undefined;
       try {
-        result.push(parseRecord(parsed, parsed.providerID));
+        return parseRecord(parsed, parsed.providerID);
       } catch {
         // A bad file for one provider is skipped without hiding other credentials.
+        return undefined;
       }
     } catch {
       // Ignore an unreadable, malformed, or symlinked credential file and continue with other providers.
+      return undefined;
     }
-  }
-  return result;
+  }));
+  return items.filter((item): item is StoredKey => item !== undefined);
 }
 
 async function listStoredKeyProviderIds(context: PluginContext): Promise<string[]> {
@@ -240,31 +241,31 @@ async function listStoredKeyProviderIds(context: PluginContext): Promise<string[
     if (isNotFound(error)) return [];
     throw error;
   });
-  const result: string[] = [];
-  for (const filename of filenames) {
-    if (!/^[a-f0-9]{64}\.json$/.test(filename)) continue;
+  const candidates = filenames.filter((filename) => /^[a-f0-9]{64}\.json$/.test(filename));
+  const ids = await Promise.all(candidates.map(async (filename): Promise<string | undefined> => {
     const path = join(directory, filename);
     try {
       const stat = await lstat(path);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 16_384 || (stat.mode & 0o077) !== 0) continue;
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 16_384 || (stat.mode & 0o077) !== 0) return undefined;
       const handle = await open(path, FS_CONSTANTS.O_RDONLY | (FS_CONSTANTS.O_NOFOLLOW ?? 0));
       let parsed: unknown;
       try {
         const opened = await handle.stat();
-        if (!opened.isFile() || opened.size > 16_384 || (opened.mode & 0o077) !== 0) continue;
+        if (!opened.isFile() || opened.size > 16_384 || (opened.mode & 0o077) !== 0) return undefined;
         parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
       } finally {
         await handle.close();
       }
       if (!isRecord(parsed) || typeof parsed.providerID !== "string" || !isOpenCodeProviderId(parsed.providerID) ||
-          filename !== `${hash(parsed.providerID)}.json`) continue;
+          filename !== `${hash(parsed.providerID)}.json`) return undefined;
       parseRecord(parsed, parsed.providerID);
-      result.push(parsed.providerID);
+      return parsed.providerID;
     } catch {
       // A malformed or unreadable credential stays hidden from configuration descriptions.
+      return undefined;
     }
-  }
-  return result;
+  }));
+  return ids.filter((id): id is string => id !== undefined);
 }
 
 export function encodeStoredKey(providerID: string, value: unknown): string {
@@ -458,22 +459,48 @@ export async function resolveAuth(
     .filter(([providerID]) => selected === undefined || providerID === selected)
     .sort(([a], [b]) => a.localeCompare(b));
 
-  for (const [providerID, rawEntry] of configuredEntries) {
-    configuredIDs.add(providerID);
+  for (const [providerID] of configuredEntries) configuredIDs.add(providerID);
+
+  type ProviderOutcome =
+    | { ok: true; providerID: string; resolved: { apiKey: string; baseURL?: string } | undefined }
+    | { ok: false; providerID: string; entry: RecordValue | undefined; error: unknown };
+
+  const storedKeysPromise = !selected
+    ? listStoredKeyFiles(context).catch(() => [] as StoredKey[])
+    : undefined;
+
+  const configuredResults = await Promise.all(configuredEntries.map(async ([providerID, rawEntry]): Promise<ProviderOutcome> => {
     const entry = record(rawEntry);
     if (!entry) {
-      if (selected === providerID) inferenceError("invalid_request", `The configuration for ${providerID} is invalid.`);
-      continue;
+      if (selected === providerID) {
+        return {
+          ok: false,
+          providerID,
+          entry,
+          error: { code: "invalid_request", message: `The configuration for ${providerID} is invalid.`, retryable: false } satisfies InferenceError,
+        };
+      }
+      return { ok: true, providerID, resolved: undefined };
     }
     try {
       const resolved = await resolveProvider(context, providerID, entry, process.env, selected === providerID);
-      if (!resolved) continue;
-      output[providerID] = resolved;
-      fingerprintRows.push([providerID, hash(resolved.apiKey), resolved.baseURL ?? null]);
+      return { ok: true, providerID, resolved };
     } catch (error) {
-      if (selected === providerID || (providerID === "opencode" && Object.hasOwn(entry, "baseURL"))) throw error;
-      // One invalid or unavailable provider credential must not hide other working providers.
+      return { ok: false, providerID, entry, error };
     }
+  }));
+
+  for (const item of configuredResults) {
+    if (!item.ok) {
+      if (selected === item.providerID || (item.providerID === "opencode" && item.entry && Object.hasOwn(item.entry, "baseURL"))) {
+        throw item.error;
+      }
+      // One invalid or unavailable provider credential must not hide other working providers.
+      continue;
+    }
+    if (!item.resolved) continue;
+    output[item.providerID] = item.resolved;
+    fingerprintRows.push([item.providerID, hash(item.resolved.apiKey), item.resolved.baseURL ?? null]);
   }
 
   if (selected) {
@@ -485,15 +512,27 @@ export async function resolveAuth(
       }
     }
   } else {
-    let storedKeys: StoredKey[] = [];
-    try { storedKeys = await listStoredKeyFiles(context); } catch { /* Configured credentials remain usable. */ }
+    const storedKeys = await storedKeysPromise!;
+    const eligible: StoredKey[] = [];
+    const seenStored = new Set<string>();
     for (const stored of storedKeys) {
-      if (disabled.has(stored.providerID) || configuredIDs.has(stored.providerID) || output[stored.providerID]) continue;
+      if (disabled.has(stored.providerID) || configuredIDs.has(stored.providerID) || output[stored.providerID] || seenStored.has(stored.providerID)) continue;
+      seenStored.add(stored.providerID);
+      eligible.push(stored);
+    }
+    const resolvedStored = await Promise.all(eligible.map(async (stored): Promise<{ providerID: string; apiKey: string } | undefined> => {
       try {
         const apiKey = stored.ref ? validateOpenCodeApiKey(await readSecretValue(context, stored.ref), stored.providerID) : stored.apiKey;
-        output[stored.providerID] = { apiKey };
-        fingerprintRows.push([stored.providerID, hash(apiKey), null]);
-      } catch { /* One unavailable key must not hide other providers. */ }
+        return { providerID: stored.providerID, apiKey };
+      } catch {
+        // One unavailable key must not hide other providers.
+        return undefined;
+      }
+    }));
+    for (const item of resolvedStored) {
+      if (!item) continue;
+      output[item.providerID] = { apiKey: item.apiKey };
+      fingerprintRows.push([item.providerID, hash(item.apiKey), null]);
     }
   }
 

@@ -8,6 +8,15 @@ import type {
 import type { Prompt } from "./protocol.js";
 
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const MIME_TYPE_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*$/;
+const BASE64_VAL = new Int8Array(128).fill(-1);
+for (let c = 65; c <= 90; c++) BASE64_VAL[c] = c - 65; // A-Z -> 0..25
+for (let c = 97; c <= 122; c++) BASE64_VAL[c] = c - 71; // a-z -> 26..51
+for (let c = 48; c <= 57; c++) BASE64_VAL[c] = c + 4; // 0-9 -> 52..61
+BASE64_VAL[43] = 62; // +
+BASE64_VAL[47] = 63; // /
+
+type ResolveOutcome = { ok: true; value: { uri: string; name?: string } } | { ok: false; error: unknown };
 
 export type PromptInput = Pick<Prompt, "text" | "files">;
 
@@ -30,13 +39,24 @@ export async function currentInput(
     const text: string[] = [];
     const files: Prompt["files"] = [];
     const start = handoff.entries.findIndex((entry) => entry.id === firstEntry.id);
+    const pendingReads: Promise<ResolveOutcome>[] = [];
+    for (let index = start; index < handoff.entries.length; index += 1) {
+      for (const part of handoff.entries[index]!.parts) {
+        if (part.type === "attachment_ref") {
+          pendingReads.push(startResolveReference(part, opts));
+        }
+      }
+    }
+    let readIndex = 0;
     for (let index = start; index < handoff.entries.length; index += 1) {
       const entry = handoff.entries[index]!;
       const segment: string[] = [];
       for (const part of entry.parts) {
         if (part.type === "text") segment.push(part.text);
         else if (part.type === "attachment_ref") {
-          const resolved = await resolveReference(part, opts);
+          const outcome = await pendingReads[readIndex++]!;
+          if (!outcome.ok) throw outcome.error;
+          const resolved = outcome.value;
           files.push({ uri: resolved.uri, ...(resolved.name ? { name: resolved.name } : {}) });
         } else if (part.type === "tool_call" || part.type === "tool_result") {
           segment.push(renderPart(part));
@@ -115,42 +135,60 @@ async function messageParts(message: InferenceMessage, files: Prompt["files"]): 
   return text.join("\n");
 }
 
-async function resolveReference(
+function startResolveReference(
   part: HandoffAttachmentRefPart,
   opts: InferenceRunOptions,
-): Promise<{ uri: string; name?: string }> {
-  if (!opts.attachments) throw inferenceError("invalid_request", "The current input has an unresolved attachment.");
-  if (opts.signal?.aborted) throw inferenceError("cancelled", "Attachment resolution was cancelled.");
+): Promise<ResolveOutcome> {
+  if (!opts.attachments) {
+    return Promise.resolve({ ok: false, error: inferenceError("invalid_request", "The current input has an unresolved attachment.") });
+  }
+  if (opts.signal?.aborted) {
+    return Promise.resolve({ ok: false, error: inferenceError("cancelled", "Attachment resolution was cancelled.") });
+  }
   let read: Promise<{ data: string; mimeType: string }>;
   try {
     read = Promise.resolve(opts.attachments.read(part.attachmentId, opts.signal ?? new AbortController().signal));
   } catch {
-    if (opts.signal?.aborted) throw inferenceError("cancelled", "Attachment resolution was cancelled.");
-    throw inferenceError("provider_error", "Could not read the current input attachment.");
+    return Promise.resolve({
+      ok: false,
+      error: opts.signal?.aborted
+        ? inferenceError("cancelled", "Attachment resolution was cancelled.")
+        : inferenceError("provider_error", "Could not read the current input attachment."),
+    });
   }
-  let value: { data: string; mimeType: string };
-  try {
-    value = await raceAbort(read, opts.signal);
-  } catch {
-    if (opts.signal?.aborted) throw inferenceError("cancelled", "Attachment resolution was cancelled.");
-    throw inferenceError("provider_error", "Could not read the current input attachment.");
-  }
-  if (value.mimeType !== part.mimeType) {
-    if (value.mimeType.toLowerCase() !== part.mimeType.toLowerCase()) {
-      throw inferenceError("provider_error", "The resolved attachment MIME type does not match its reference.");
-    }
-  }
-  if ((part.kind === "image") !== value.mimeType.toLowerCase().startsWith("image/")) {
-    throw inferenceError("provider_error", "The resolved attachment MIME type does not match its kind.");
-  }
-  if (opts.signal?.aborted) throw inferenceError("cancelled", "Attachment resolution was cancelled.");
-  if (!Number.isSafeInteger(part.sizeBytes) || part.sizeBytes < 0) {
-    throw inferenceError("invalid_request", "The attachment reference size is invalid.");
-  }
-  return {
-    uri: dataUri(value.data, value.mimeType, part.sizeBytes),
-    ...(part.name ? { name: safeName(part.name) } : {}),
-  };
+  return raceAbort(read, opts.signal).then(
+    (value): ResolveOutcome => {
+      try {
+        if (value.mimeType !== part.mimeType) {
+          if (value.mimeType.toLowerCase() !== part.mimeType.toLowerCase()) {
+            throw inferenceError("provider_error", "The resolved attachment MIME type does not match its reference.");
+          }
+        }
+        if ((part.kind === "image") !== value.mimeType.toLowerCase().startsWith("image/")) {
+          throw inferenceError("provider_error", "The resolved attachment MIME type does not match its kind.");
+        }
+        if (opts.signal?.aborted) throw inferenceError("cancelled", "Attachment resolution was cancelled.");
+        if (!Number.isSafeInteger(part.sizeBytes) || part.sizeBytes < 0) {
+          throw inferenceError("invalid_request", "The attachment reference size is invalid.");
+        }
+        return {
+          ok: true,
+          value: {
+            uri: dataUri(value.data, value.mimeType, part.sizeBytes),
+            ...(part.name ? { name: safeName(part.name) } : {}),
+          },
+        };
+      } catch (error) {
+        return { ok: false, error };
+      }
+    },
+    (): ResolveOutcome => ({
+      ok: false,
+      error: opts.signal?.aborted
+        ? inferenceError("cancelled", "Attachment resolution was cancelled.")
+        : inferenceError("provider_error", "Could not read the current input attachment."),
+    }),
+  );
 }
 
 function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -173,17 +211,45 @@ function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   });
 }
 
-function dataUri(base64: string, mimeType: string, expectedBytes?: number): string {
-  if (typeof mimeType !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*$/.test(mimeType)) {
-    throw inferenceError("invalid_request", "The attachment MIME type is invalid.");
-  }
-  if (typeof base64 !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64)) {
+function canonicalBase64ByteLength(base64: string): number {
+  if (typeof base64 !== "string") {
     throw inferenceError("invalid_request", "The attachment data is not valid base64.");
   }
-  const bytes = Buffer.from(base64, "base64");
-  if (bytes.toString("base64") !== base64) throw inferenceError("invalid_request", "The attachment is not canonical base64.");
-  if (bytes.length > MAX_ATTACHMENT_BYTES) throw inferenceError("invalid_request", "The attachment exceeds the 20 MiB limit.");
-  if (expectedBytes !== undefined && bytes.length !== expectedBytes) {
+  const len = base64.length;
+  if (len === 0) return 0;
+  if ((len & 3) !== 0) {
+    throw inferenceError("invalid_request", "The attachment data is not valid base64.");
+  }
+  let padding = 0;
+  if (base64.charCodeAt(len - 1) === 61) {
+    padding = base64.charCodeAt(len - 2) === 61 ? 2 : 1;
+  }
+  const end = len - padding;
+  for (let i = 0; i < end; i += 1) {
+    const code = base64.charCodeAt(i);
+    if (code >= 128 || BASE64_VAL[code]! < 0) {
+      throw inferenceError("invalid_request", "The attachment data is not valid base64.");
+    }
+  }
+  if (padding === 1) {
+    if ((BASE64_VAL[base64.charCodeAt(end - 1)]! & 0x03) !== 0) {
+      throw inferenceError("invalid_request", "The attachment is not canonical base64.");
+    }
+  } else if (padding === 2) {
+    if ((BASE64_VAL[base64.charCodeAt(end - 1)]! & 0x0f) !== 0) {
+      throw inferenceError("invalid_request", "The attachment is not canonical base64.");
+    }
+  }
+  return (len / 4) * 3 - padding;
+}
+
+function dataUri(base64: string, mimeType: string, expectedBytes?: number): string {
+  if (typeof mimeType !== "string" || !MIME_TYPE_PATTERN.test(mimeType)) {
+    throw inferenceError("invalid_request", "The attachment MIME type is invalid.");
+  }
+  const byteLength = canonicalBase64ByteLength(base64);
+  if (byteLength > MAX_ATTACHMENT_BYTES) throw inferenceError("invalid_request", "The attachment exceeds the 20 MiB limit.");
+  if (expectedBytes !== undefined && byteLength !== expectedBytes) {
     throw inferenceError("provider_error", "The resolved attachment size does not match its reference.");
   }
   return `data:${mimeType};base64,${base64}`;

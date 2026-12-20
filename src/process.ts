@@ -19,6 +19,18 @@ export interface IsolatedRunOptions {
 const active = new Set<Child>();
 const workerPath = fileURLToPath(new URL("./worker.ts", import.meta.url));
 const TERMINATION_GRACE_MS = 150;
+let cachedOpenCodeBinPathEnv: string | undefined;
+let cachedOpenCodeBin: string | undefined;
+
+function resolveOpenCodeBin(): string {
+  const pathEnv = process.env.PATH;
+  if (cachedOpenCodeBin !== undefined && cachedOpenCodeBinPathEnv === pathEnv) {
+    return cachedOpenCodeBin;
+  }
+  cachedOpenCodeBinPathEnv = pathEnv;
+  cachedOpenCodeBin = Bun.which("opencode") ?? "";
+  return cachedOpenCodeBin;
+}
 
 function isWithin(parentPath: string, childPath: string): boolean {
   const path = relative(resolve(parentPath), resolve(childPath));
@@ -76,7 +88,7 @@ export async function createPrivateRoot(dataDir: string): Promise<string> {
     if (info.isSymbolicLink() || !info.isDirectory()) {
       throw new OpenCodeError("provider_unavailable", "The OpenCode scratch directory is not a private directory.");
     }
-    await chmod(scratch, 0o700);
+    if ((info.mode & 0o077) !== 0) await chmod(scratch, 0o700);
   } catch (error) {
     if (error instanceof OpenCodeError) throw error;
     throw new OpenCodeError("provider_unavailable", "The OpenCode scratch directory is unavailable.");
@@ -85,11 +97,13 @@ export async function createPrivateRoot(dataDir: string): Promise<string> {
   const root = await mkdtemp(join(scratch, "opencode-job-"));
   try {
     await chmod(root, 0o700);
-    for (const name of ["home", "tmp", "xdg-data", "xdg-config", "xdg-cache", "xdg-state", "xdg-runtime"]) {
-      const path = join(root, name);
-      await mkdir(path, { mode: 0o700 });
-      await chmod(path, 0o700);
-    }
+    await Promise.all(
+      ["home", "tmp", "xdg-data", "xdg-config", "xdg-cache", "xdg-state", "xdg-runtime"].map(async (name) => {
+        const path = join(root, name);
+        await mkdir(path, { mode: 0o700 });
+        await chmod(path, 0o700);
+      }),
+    );
     return root;
   } catch (error) {
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
@@ -110,7 +124,7 @@ function emptyEnvironment(root: string, dbPath: string): Record<string, string> 
     OPENCODE_DB: dbPath,
     OPENCODE_DISABLE_MODELS_FETCH: "1",
     OPENCODE_DISABLE_AUTOUPDATE: "1",
-    WINDLINE_OPENCODE_BIN: Bun.which("opencode") ?? "",
+    WINDLINE_OPENCODE_BIN: resolveOpenCodeBin(),
     PATH: "/usr/local/bin:/usr/bin:/bin",
   };
 }
