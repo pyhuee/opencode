@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ModelInfo, PluginContext, PluginRunInvocation } from "@windline/sdk";
+import type { CliPrompts, ModelInfo, PluginCliHost, PluginContext, PluginRunInvocation } from "@windline/sdk";
+import { createPluginCliHost } from "@windline/core";
 import { runCli } from "../src/cli.js";
 
 const roots: string[] = [];
@@ -72,6 +73,49 @@ afterEach(async () => {
 });
 
 describe("OpenCode plugin CLI", () => {
+  it("uses a hidden injected password prompt only for interactive login", async () => {
+    capture();
+    const root = await mkdtemp(join(tmpdir(), "windline-opencode-interactive-"));
+    roots.push(root);
+    const pluginContext = context(join(root, "plugin-data"));
+    const secret = "hidden-interactive-fixture-key";
+    const prompts: CliPrompts = {
+      async select<T extends string>(_message: string, options: readonly { value: T }[]) {
+        expect(options.map((option) => String(option.value))).toContain("login");
+        return "login" as T;
+      },
+      async multiselect() { return []; },
+      async text(message) { return message.includes("provider") ? "openai" : ""; },
+      async password(message) { expect(message).toBe("API key"); return secret; },
+      async confirm() { return false; },
+    };
+    const lines: string[] = [];
+    const cli = createPluginCliHost({ interactive: true, io: { out: (line) => lines.push(line), err: (line) => lines.push(line) }, prompts });
+    expect(await runCli({ ...invocation([], pluginContext), cli }, async () => [])).toBe(0);
+    expect(output.prompt).toBe("");
+    expect(lines.join("\n")).toContain("Stored an API key for openai.");
+    expect(lines.join("\n")).not.toContain(secret);
+    expect(await runCli(invocation(["status", "openai", "--json"], pluginContext), async () => [])).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!)).toEqual({ providers: [{ provider: "openai", configured: true }] });
+  });
+
+  it("cancels a password prompt without storing a key", async () => {
+    capture();
+    const root = await mkdtemp(join(tmpdir(), "windline-opencode-cancel-"));
+    roots.push(root);
+    const pluginContext = context(join(root, "plugin-data"));
+    const cancelled = new Error("prompt cancelled");
+    const prompts: CliPrompts = {
+      async select<T extends string>() { return "login" as T; }, async multiselect() { return []; },
+      async text() { return "openai"; }, async password() { throw cancelled; }, async confirm() { return false; },
+    };
+    const base = createPluginCliHost({ interactive: true, io: { out: () => {}, err: () => {} }, prompts });
+    const cli = { ...base, isCancelled: (error: unknown) => error === cancelled, printError: () => 130 } as PluginCliHost;
+    expect(await runCli({ ...invocation(["login", "openai"], pluginContext), cli }, async () => [])).toBe(130);
+    expect(await runCli(invocation(["status", "openai", "--json"], pluginContext), async () => [])).toBe(0);
+    expect(JSON.parse(output.stdout.at(-1)!)).toEqual({ providers: [{ provider: "openai", configured: false }] });
+  });
+
   it("stores a stdin key locally, reports status, and logs out without requiring secret@1", async () => {
     capture();
     const root = await mkdtemp(join(tmpdir(), "windline-opencode-cli-"));
