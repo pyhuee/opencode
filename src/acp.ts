@@ -1,7 +1,5 @@
 import { Database } from "bun:sqlite";
 import { historicalText } from "./history.js";
-import { createInterface } from "node:readline";
-import { Readable } from "node:stream";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { InferenceStreamEvent, InferenceRunResult, ReasoningEffort } from "@windline/sdk";
@@ -61,12 +59,14 @@ export async function runAcpJob(job: Job, options: Options): Promise<Reply> {
     : undefined;
   if (mcp) Object.assign(permission, { "windline_*": "allow" });
   const cwd = join(dirname(db), "workspace");
-  await mkdir(cwd, { mode: 0o700, recursive: true });
   const system = job.kind === "run" ? job.systemPrompt : undefined;
   const inlineSystem = system && !/\{(env|file):/i.test(system) ? system : undefined;
   // Materialize only this job's providers. The parent removes the private XDG tree on exit.
   const configDir = join(process.env.XDG_CONFIG_HOME!, "opencode");
-  await mkdir(configDir, { mode: 0o700, recursive: true });
+  await Promise.all([
+    mkdir(cwd, { mode: 0o700, recursive: true }),
+    mkdir(configDir, { mode: 0o700, recursive: true }),
+  ]);
   await writeFile(
     join(configDir, "opencode.json"),
     JSON.stringify({
@@ -198,23 +198,43 @@ export async function runAcpJob(job: Job, options: Options): Promise<Reply> {
     }
   }
   async function read() {
-    try {
-      const lines = createInterface({ input: Readable.from(proc.stdout) });
-      for await (const line of lines) {
-        const msg = JSON.parse(line);
-        if (msg.method) {
-          if (msg.id != null) void respond(msg).catch(cancel);
-          else if (msg.method === "session/update" && msg.params.sessionId === sessionId)
-            update(msg.params.update);
-          continue;
-        }
-        const wait = pending.get(msg.id);
-        pending.delete(msg.id);
-        if (msg.error)
-          wait?.reject({ ...msg.error.data, type: msg.error.data?.errorName, message: msg.error.message });
-        else wait?.resolve(msg.result);
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    const handleLine = (raw: string) => {
+      const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+      if (!line) return;
+      const msg = JSON.parse(line);
+      if (msg.method) {
+        if (msg.id != null) void respond(msg).catch(cancel);
+        else if (msg.method === "session/update" && msg.params.sessionId === sessionId)
+          update(msg.params.update);
+        return;
       }
+      const wait = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error)
+        wait?.reject({ ...msg.error.data, type: msg.error.data?.errorName, message: msg.error.message });
+      else wait?.resolve(msg.result);
+    };
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let start = 0;
+        let newline = buffer.indexOf("\n", start);
+        while (newline !== -1) {
+          handleLine(buffer.slice(start, newline));
+          start = newline + 1;
+          newline = buffer.indexOf("\n", start);
+        }
+        if (start > 0) buffer = buffer.slice(start);
+      }
+      buffer += decoder.decode();
+      if (buffer.length > 0) handleLine(buffer);
     } finally {
+      reader.releaseLock();
       for (const wait of pending.values()) wait.reject({ code: "provider_unavailable" });
     }
   }
@@ -286,11 +306,13 @@ export async function runAcpJob(job: Job, options: Options): Promise<Reply> {
       ];
       prompt.push({ type: "text", text: parts.filter(Boolean).join("\n\n") });
       for (const file of job.prompt.files) {
-        const match = /^data:([^;]+);base64,(.*)$/.exec(file.uri);
-        if (!match) throw { code: "invalid_request" };
-        const [, mimeType, data] = match;
+        if (!file.uri.startsWith("data:")) throw { code: "invalid_request" };
+        const marker = file.uri.indexOf(";base64,", 5);
+        if (marker <= 5 || file.uri.indexOf(";", 5) !== marker) throw { code: "invalid_request" };
+        const mimeType = file.uri.slice(5, marker);
+        const data = file.uri.slice(marker + 8);
         prompt.push(
-          mimeType!.startsWith("image/")
+          mimeType.startsWith("image/")
             ? { type: "image", mimeType, data }
             : {
                 type: "resource",
